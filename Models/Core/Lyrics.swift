@@ -98,7 +98,20 @@ extension LyricLine {
 
         return sorted
     }
-    
+
+    /// Parse untimed lyrics: one line per non-empty line, all with startTime 0.
+    /// Used for `.lrc` files that hold plain text (some downloaders, e.g. spotDL,
+    /// write unsynced lyrics this way). LRC header tags such as `[ar:...]` are
+    /// skipped so a header-only file yields no lyrics; labels like `[Chorus]` stay.
+    static func parsePlainText(from string: String) -> Lyrics {
+        let headerTagPattern = "^\\[[A-Za-z]+:[^\\]]*\\]$"
+        return normalizingNewlines(string)
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0.range(of: headerTagPattern, options: .regularExpression) == nil }
+            .map { LyricLine(text: $0, startTime: 0, endTime: nil) }
+    }
+
     /// Parse the lyrics from the SRT files
     static func parseSRT(from srtString: String) -> Lyrics {
         // Divide the content into blocks based on blank lines.

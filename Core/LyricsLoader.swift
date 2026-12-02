@@ -61,8 +61,14 @@ enum LyricsLoader {
             if !parsed.isEmpty {
                 return (parsed, .lrc)
             }
+            // Untimed .lrc (plain lyrics, no [mm:ss] timestamps): show it as plain
+            // lyrics, the same way embedded and online plain lyrics are shown.
+            let plain = LyricLine.parsePlainText(from: content)
+            if !plain.isEmpty {
+                return (plain, .lrc)
+            }
         }
-        
+
         // SRT
         let srtURL = baseURL.appendingPathExtension("srt")
         if FileManager.default.fileExists(atPath: srtURL.path),
