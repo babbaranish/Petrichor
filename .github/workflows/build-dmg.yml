@@ -7,6 +7,11 @@ name: Build DMG (Petrichor Anish)
 on:
   push:
     branches: [ "main", "anish-build" ]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.github/assets/**'
   workflow_dispatch:
 
 concurrency:

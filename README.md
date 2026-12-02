@@ -18,6 +18,8 @@ Everything else is unchanged from upstream. Credit for the app goes to Kushal Pa
 
 ### Using the linked playlist folder
 
+<p align="center"><img src="docs/images/linked-playlist-folder.svg" width="860" alt="Settings, Library tab: 1 Choose your playlists folder, 2 Sync Now or just open the app, 3 Apply Anyway for files the safety check held back, 4 linked playlists show Linked to Name.m3u"/></p>
+
 1. Add your music folder to the library in **Settings > Library**.
 2. In the **Linked Playlist Folder** section, click **Choose...** and pick your playlists folder (for example `~/Music/Playlists`). The first sync starts right away.
 3. Afterwards, playlists update automatically each time Petrichor opens, or when you click **Sync Now**.
