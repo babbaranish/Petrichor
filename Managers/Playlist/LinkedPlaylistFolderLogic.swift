@@ -27,6 +27,8 @@ struct LinkedPlaylistFileState: Codable, Equatable {
     var message: String?                      // last result shown in Settings
     var canApplyAnyway = false                // true when the import refused the change
     var lastAttempt: Date?
+    var refusedHash: String?                  // SHA-256 hex of the refused bytes; Apply Anyway is bound to it
+    var libraryTrackCountAtApply: Int?        // library track count at the last successful apply
 }
 
 enum LinkedPlaylistDecision: Equatable {
@@ -37,6 +39,7 @@ enum LinkedPlaylistDecision: Equatable {
 enum LinkedPlaylistFolderLogic {
     static let maxFiles = 200
     static let fileMissingMessage = "File not found, playlist kept"
+    static let changedSinceCheckMessage = "File changed since the check, so it was checked again"
 
     /// Filters and orders the files in the linked folder for one sync.
     /// Hidden names and extensions outside `allowedExtensions` are ignored. Files whose stems collide
@@ -70,12 +73,14 @@ enum LinkedPlaylistFolderLogic {
     /// 2. The linked playlist is gone: apply and recreate it, whatever the hash.
     /// 3. The last attempt failed: retry.
     /// 4. The content changed since the last successful apply: apply.
-    /// 5. Tracks were missing last time: apply, so newly scanned tracks are picked up.
+    /// 5. Tracks were missing last time and the library track count changed since (or either count is
+    ///    unknown): apply, so newly scanned tracks are picked up.
     /// 6. Otherwise skip.
     static func decide(
         record: LinkedPlaylistFileState?,
         contentHash: String,
-        linkedPlaylistExists: Bool
+        linkedPlaylistExists: Bool,
+        libraryTrackCount: Int?
     ) -> LinkedPlaylistDecision {
         guard let record = record, let playlistID = record.playlistID else {
             return .apply(targetPlaylistID: nil)
@@ -90,9 +95,37 @@ enum LinkedPlaylistFolderLogic {
             return .apply(targetPlaylistID: playlistID)
         }
         if record.lastMissingCount > 0 {
-            return .apply(targetPlaylistID: playlistID)
+            guard let stored = record.libraryTrackCountAtApply,
+                  let libraryTrackCount,
+                  stored == libraryTrackCount else {
+                return .apply(targetPlaylistID: playlistID)
+            }
         }
         return .skipUnchanged
+    }
+
+    /// Apply Anyway turns the safeguards off only for the exact bytes that were refused. A record that
+    /// isn't a refusal, or whose file changed since, is applied with the safeguards on.
+    static func allowLargeChangesForApplyAnyway(record: LinkedPlaylistFileState?, currentHash: String) -> Bool {
+        guard let record, record.status == .failed, record.canApplyAnyway,
+              let refusedHash = record.refusedHash else { return false }
+        return refusedHash == currentHash
+    }
+
+    /// A file that was missing is back and needs no apply: clears the File not found state.
+    /// Returns true when the record changed and needs writing.
+    static func clearFileMissing(_ record: inout LinkedPlaylistFileState) -> Bool {
+        guard record.status == .fileMissing else { return false }
+        record.status = .synced
+        record.message = nil
+        record.canApplyAnyway = false
+        record.refusedHash = nil
+        return true
+    }
+
+    /// A record key must be one plain file name in the linked folder, never a path or a hidden name.
+    static func isSafeFileKey(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && !name.hasPrefix(".")
     }
 
     /// Marks records whose file is no longer in the folder. A record keeps its playlist, so it is marked
@@ -107,6 +140,7 @@ enum LinkedPlaylistFolderLogic {
             if let playlistID = record.playlistID, existingPlaylistIDs.contains(playlistID) {
                 record.status = .fileMissing
                 record.canApplyAnyway = false
+                record.refusedHash = nil
                 record.message = fileMissingMessage
                 state.files[name] = record
             } else {
@@ -125,6 +159,11 @@ enum LinkedPlaylistFolderLogic {
         return "\(fileText), \(updated) updated, \(skipped) skipped"
     }
 
+    /// Result text for an Apply Anyway whose file changed after it was refused, so it was checked again.
+    static func recheckedMessage(_ message: String) -> String {
+        "\(changedSinceCheckMessage). \(message)"
+    }
+
     /// Result text for a file that was applied. Recreated means its linked playlist had been deleted.
     static func appliedMessage(recreated: Bool, missingCount: Int) -> String {
         let base = recreated ? "Recreated" : "Updated"
@@ -140,7 +179,8 @@ enum LinkedPlaylistFolderLogic {
     }
 }
 
-/// Reads and writes the state file as one JSON document. A missing or unreadable file loads as empty state.
+/// Reads and writes the state file as one JSON document. A missing or unreadable file loads as empty state,
+/// and records whose key isn't a plain file name are dropped on load.
 struct LinkedPlaylistFolderStore {
     let fileURL: URL
 
@@ -153,7 +193,9 @@ struct LinkedPlaylistFolderStore {
             return LinkedPlaylistFolderState()
         }
         do {
-            return try JSONDecoder().decode(LinkedPlaylistFolderState.self, from: data)
+            var state = try JSONDecoder().decode(LinkedPlaylistFolderState.self, from: data)
+            state.files = state.files.filter { LinkedPlaylistFolderLogic.isSafeFileKey($0.key) }
+            return state
         } catch {
             return LinkedPlaylistFolderState()
         }

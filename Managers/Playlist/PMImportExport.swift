@@ -95,6 +95,8 @@ enum PlaylistReplaceError: Error, LocalizedError {
     case tooFewMatched(matched: Int, total: Int)
     case unknownSourceFolder(unmatched: Int, total: Int)
     case tooManyRemoved(playlistName: String, removed: Int, current: Int)
+    /// Linking a file to an existing, unlinked playlist would remove some of its tracks
+    case unlinkedPlaylistHasOtherTracks(playlistName: String)
     case saveFailed(playlistName: String)
 
     private static let allowHint = "Turn on Allow Large Changes to apply anyway."
@@ -110,6 +112,9 @@ enum PlaylistReplaceError: Error, LocalizedError {
         case .tooManyRemoved(let playlistName, let removed, let current):
             return "Replace stopped: it would remove \(removed) of the \(current) tracks in \(playlistName). " +
                 "Nothing was changed. \(Self.allowHint)"
+        case .unlinkedPlaylistHasOtherTracks(let playlistName):
+            return "Playlist '\(playlistName)' already exists with tracks that aren't in this file. " +
+                "Nothing was changed. Use Apply Anyway to replace it."
         case .saveFailed(let playlistName):
             return "Couldn't update \(playlistName). Nothing was changed. Try again."
         }
@@ -373,8 +378,10 @@ extension PlaylistManager {
             while relativePath.hasPrefix("./") {
                 relativePath = String(relativePath.dropFirst(2))
             }
+            // Stored paths are absolute, so the raw relative entry can't match; trying it
+            // would only add lookups (one a table scan) for every missing entry
             let resolved = sourceDirectory.appendingPathComponent(relativePath).standardizedFileURL.path
-            variations.insert(resolved, at: 0)
+            variations = [resolved]
         }
         
         return variations
@@ -408,13 +415,17 @@ extension PlaylistManager {
     /// (the linked playlist folder) replaces exactly that regular, content-editable playlist
     /// whatever its name, with the same safeguards, and wins over `replaceExisting`. If it no
     /// longer exists this returns `linkedPlaylistNotFound` and creates nothing.
+    /// `adoptingUnlinkedPlaylist` (the linked folder taking over a playlist by name) adds a
+    /// safeguard when Replace matches an existing playlist: it stops if any of the playlist's
+    /// tracks would be removed. It has no effect when a playlist is created.
     func importPlaylistFromAutomation(
         data: Data,
         playlistName: String,
         sourceDirectory: URL?,
         replaceExisting: Bool,
         allowLargeChanges: Bool = false,
-        targetPlaylistID: UUID? = nil
+        targetPlaylistID: UUID? = nil,
+        adoptingUnlinkedPlaylist: Bool = false
     ) async -> PlaylistAutomationImportResult {
         guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             Logger.error("Failed to decode '\(playlistName)' (tried UTF-8 and Latin-1)")
@@ -447,7 +458,8 @@ extension PlaylistManager {
                 linkedTarget,
                 trackPaths: trackPaths,
                 sourceDirectory: sourceDirectory,
-                allowLargeChanges: allowLargeChanges
+                allowLargeChanges: allowLargeChanges,
+                refuseAnyRemoval: false
             )
             return PlaylistAutomationImportResult(
                 result: result,
@@ -489,7 +501,8 @@ extension PlaylistManager {
             target,
             trackPaths: trackPaths,
             sourceDirectory: sourceDirectory,
-            allowLargeChanges: allowLargeChanges
+            allowLargeChanges: allowLargeChanges,
+            refuseAnyRemoval: adoptingUnlinkedPlaylist
         )
         return PlaylistAutomationImportResult(
             result: result,
@@ -596,6 +609,8 @@ extension PlaylistManager {
     /// - more entries are unmatched than matched;
     /// - the file's real folder is unknown and any entry is unmatched (filename-only matching
     ///   can't tell same-named files apart, so real tracks could silently drop out);
+    /// - `refuseAnyRemoval` is set (an unlinked playlist being adopted) and any track would
+    ///   be removed;
     /// - the playlist has at least 10 tracks and more than half of them would be removed.
     /// Returns nil when the replace may go ahead.
     nonisolated static func replaceSafeguardError(
@@ -605,7 +620,8 @@ extension PlaylistManager {
         currentTrackCount: Int,
         removedTrackCount: Int,
         sourceFolderKnown: Bool,
-        allowLargeChanges: Bool
+        allowLargeChanges: Bool,
+        refuseAnyRemoval: Bool = false
     ) -> PlaylistReplaceError? {
         guard !allowLargeChanges else { return nil }
         let totalEntries = matchedEntries + unmatchedEntries
@@ -615,6 +631,9 @@ extension PlaylistManager {
         }
         if !sourceFolderKnown && unmatchedEntries > 0 {
             return .unknownSourceFolder(unmatched: unmatchedEntries, total: totalEntries)
+        }
+        if refuseAnyRemoval && removedTrackCount > 0 {
+            return .unlinkedPlaylistHasOtherTracks(playlistName: playlistName)
         }
         if currentTrackCount >= 10 && removedTrackCount * 2 > currentTrackCount {
             return .tooManyRemoved(playlistName: playlistName, removed: removedTrackCount, current: currentTrackCount)
@@ -626,12 +645,14 @@ extension PlaylistManager {
     /// safeguards, removals, additions and new order all run in one database transaction, so
     /// on any failure the playlist keeps its tracks. Kept tracks retain their dateAdded. The
     /// in-memory state is then updated as the playlist editor's save does. Leaves the
-    /// playlist untouched when no entry matches the library.
+    /// playlist untouched when no entry matches the library, or when it already has exactly
+    /// these tracks in this order. `refuseAnyRemoval` is passed to `replaceSafeguardError`.
     private func replacePlaylistTracks(
         _ playlist: Playlist,
         trackPaths: [String],
         sourceDirectory: URL?,
-        allowLargeChanges: Bool
+        allowLargeChanges: Bool,
+        refuseAnyRemoval: Bool
     ) async -> PlaylistImportResult {
         guard !trackPaths.isEmpty else {
             Logger.error("Empty M3U file: \(playlist.name)")
@@ -657,13 +678,12 @@ extension PlaylistManager {
             )
         }
 
-        // One entry per track, first occurrence wins, matching what the database stores
+        // One entry per track, first occurrence wins, matching what the database stores.
+        // No artwork yet: only tracks added to a loaded playlist need it, after the write.
         var seenTrackIds = Set<Int64>()
-        var uniqueTracks = matchResult.matchedTracks.filter { track in
+        let newTracks = matchResult.matchedTracks.filter { track in
             track.trackId.map { seenTrackIds.insert($0).inserted } ?? false
         }
-        dbManager.populateAlbumArtworkForTracks(&uniqueTracks)
-        let newTracks = uniqueTracks
         let newTrackIds = newTracks.compactMap { $0.trackId }
         let newTrackIdSet = Set(newTrackIds)
 
@@ -672,7 +692,7 @@ extension PlaylistManager {
         let unmatchedEntries = matchResult.unmatchedPaths.count
         let sourceFolderKnown = sourceDirectory != nil
 
-        let changes: (added: Int, removed: Int)
+        let changes: (added: Int, removed: Int, unchanged: Bool)
         do {
             // The safeguards run inside the write, against the membership being replaced
             changes = try await dbManager.replacePlaylistTracks(
@@ -687,7 +707,8 @@ extension PlaylistManager {
                     currentTrackCount: currentTrackIds.count,
                     removedTrackCount: removedTrackCount,
                     sourceFolderKnown: sourceFolderKnown,
-                    allowLargeChanges: allowLargeChanges
+                    allowLargeChanges: allowLargeChanges,
+                    refuseAnyRemoval: refuseAnyRemoval
                 ) {
                     throw refusal
                 }
@@ -708,8 +729,46 @@ extension PlaylistManager {
             )
         }
 
+        let result = PlaylistImportResult(
+            playlistName: playlistName,
+            totalTracksInFile: trackPaths.count,
+            tracksAdded: newTrackIds.count,
+            tracksMissing: matchResult.unmatchedPaths,
+            error: nil,
+            playlistID: playlist.id
+        )
+
+        // Already up to date: nothing was written, so leave the in-memory playlists alone
+        if changes.unchanged {
+            Logger.info("Tracks of '\(playlistName)' already match, \(unmatchedEntries) not found")
+            return result
+        }
+
+        // Kept tracks reuse their loaded objects and a cold playlist only updates its count,
+        // so only tracks added to a playlist loaded in memory need their artwork
+        let loadedTrackIds: Set<Int64>? = await MainActor.run {
+            guard let loaded = playlists.first(where: { $0.id == playlist.id }), !loaded.tracks.isEmpty else {
+                return nil
+            }
+            return Set(loaded.tracks.compactMap { $0.trackId })
+        }
+        var displayTracks = newTracks
+        if let loadedTrackIds {
+            let addedIndices = displayTracks.indices.filter { index in
+                displayTracks[index].trackId.map { !loadedTrackIds.contains($0) } ?? false
+            }
+            var addedTracks = addedIndices.map { displayTracks[$0] }
+            if !addedTracks.isEmpty {
+                dbManager.populateAlbumArtworkForTracks(&addedTracks)
+                for (index, track) in zip(addedIndices, addedTracks) {
+                    displayTracks[index] = track
+                }
+            }
+        }
+        let tracksToApply = displayTracks
+
         await MainActor.run {
-            applyReplacedTracksInMemory(playlistID: playlist.id, newTracks: newTracks)
+            applyReplacedTracksInMemory(playlistID: playlist.id, newTracks: tracksToApply)
 
             // Show the file's order, as the editor does after a reorder, unless the user
             // already chose a sort for this playlist. No .trackTableSortChanged post: this
@@ -725,14 +784,7 @@ extension PlaylistManager {
             "\(newTrackIds.count) total, \(unmatchedEntries) not found"
         )
 
-        return PlaylistImportResult(
-            playlistName: playlistName,
-            totalTracksInFile: trackPaths.count,
-            tracksAdded: newTrackIds.count,
-            tracksMissing: matchResult.unmatchedPaths,
-            error: nil,
-            playlistID: playlist.id
-        )
+        return result
     }
 
     /// Mirror a saved replace in memory, as addTracksToPlaylist, removeTracksFromPlaylist

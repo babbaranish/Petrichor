@@ -254,22 +254,28 @@ extension LibraryManager {
     }
 
     /// Refresh the watched folders. Single-flight: a call made while a refresh runs doesn't scan
-    /// again, it joins the running one. A hard refresh requested during a normal one queues a
-    /// single hard follow-up instead. `completion` runs once, on the main thread, when the
-    /// refresh it joined (or the follow-up) finishes, whether or not any folder needed scanning.
-    func refreshLibrary(hardRefresh: Bool = false, completion: (() -> Void)? = nil) {
+    /// again, it joins the running one. Two cases queue one follow-up refresh instead, which
+    /// later calls coalesce into: a hard refresh asked for during a normal one, and a normal call
+    /// made after the running refresh chose its folders (a hard follow-up wins if both apply).
+    /// `completion` runs once, on the main thread, when the refresh it joined finishes, or after
+    /// the follow-up when one is queued, whether or not any folder needed scanning.
+    /// `priority` sets the scan task's priority when this call starts a scan (nil inherits the
+    /// caller's); a call that joins a running scan doesn't change it.
+    func refreshLibrary(hardRefresh: Bool = false, priority: TaskPriority? = nil, completion: (() -> Void)? = nil) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                self.refreshLibrary(hardRefresh: hardRefresh, completion: completion)
+                self.refreshLibrary(hardRefresh: hardRefresh, priority: priority, completion: completion)
             }
             return
         }
 
         if isLibraryRefreshInFlight {
             if hardRefresh && !isInFlightLibraryRefreshHard {
-                isHardLibraryRefreshQueued = true
-                if let completion { queuedHardLibraryRefreshCompletions.append(completion) }
+                queueLibraryRefreshFollowUp(hard: true, priority: priority, completion: completion)
                 Logger.info("Refresh already running, queued a hard refresh to follow it")
+            } else if !hardRefresh && (isLibraryRefreshQueued || hasInFlightLibraryRefreshChosenFolders) {
+                queueLibraryRefreshFollowUp(hard: false, priority: priority, completion: completion)
+                Logger.info("Refresh already running past folder selection, queued a refresh to follow it")
             } else {
                 if let completion { pendingLibraryRefreshCompletions.append(completion) }
                 Logger.info("Refresh already running, joining it")
@@ -280,31 +286,51 @@ extension LibraryManager {
         if let completion { pendingLibraryRefreshCompletions.append(completion) }
         isLibraryRefreshInFlight = true
         isInFlightLibraryRefreshHard = hardRefresh
-        performLibraryRefresh(hardRefresh: hardRefresh)
+        performLibraryRefresh(hardRefresh: hardRefresh, priority: priority)
     }
 
-    /// Main thread only. Ends the running refresh: starts the queued hard follow-up if there is
-    /// one (so calls made from the completions join it), then runs and clears the completions.
-    private func finishLibraryRefresh() {
-        let completions = pendingLibraryRefreshCompletions
-        pendingLibraryRefreshCompletions = []
-        isLibraryRefreshInFlight = false
-        isInFlightLibraryRefreshHard = false
+    /// Main thread only. Adds a call to the single queued follow-up, making it hard if asked.
+    /// The follow-up runs at the highest priority its callers asked for, so a background caller
+    /// can't slow down a user's refresh. Nil counts as what a plain `Task {}` started here would
+    /// inherit: the caller's priority, capped at `.userInitiated` like the main thread's is.
+    private func queueLibraryRefreshFollowUp(hard: Bool, priority: TaskPriority?, completion: (() -> Void)?) {
+        let effectivePriority = priority ?? min(Task.currentPriority, .userInitiated)
+        queuedLibraryRefreshPriority = max(queuedLibraryRefreshPriority ?? effectivePriority, effectivePriority)
+        isLibraryRefreshQueued = true
+        isQueuedLibraryRefreshHard = isQueuedLibraryRefreshHard || hard
+        if let completion { queuedLibraryRefreshCompletions.append(completion) }
+    }
 
-        if isHardLibraryRefreshQueued {
-            isHardLibraryRefreshQueued = false
-            pendingLibraryRefreshCompletions = queuedHardLibraryRefreshCompletions
-            queuedHardLibraryRefreshCompletions = []
-            isLibraryRefreshInFlight = true
-            isInFlightLibraryRefreshHard = true
-            Logger.info("Starting queued hard refresh")
-            performLibraryRefresh(hardRefresh: true)
+    /// Main thread only. Ends the running refresh. With a follow-up queued, starts it and moves
+    /// this refresh's completions onto it, so their work (say, a linked playlist pass) doesn't
+    /// contend with the rescan; they run once, after it. Otherwise runs the completions with the
+    /// state already idle, so a call made from one starts a new refresh instead of re-queuing.
+    private func finishLibraryRefresh() {
+        hasInFlightLibraryRefreshChosenFolders = false
+
+        guard isLibraryRefreshQueued else {
+            let completions = pendingLibraryRefreshCompletions
+            pendingLibraryRefreshCompletions = []
+            isLibraryRefreshInFlight = false
+            isInFlightLibraryRefreshHard = false
+            completions.forEach { $0() }
+            return
         }
 
-        completions.forEach { $0() }
+        let hard = isQueuedLibraryRefreshHard
+        let priority = queuedLibraryRefreshPriority
+        pendingLibraryRefreshCompletions += queuedLibraryRefreshCompletions
+        queuedLibraryRefreshCompletions = []
+        isLibraryRefreshQueued = false
+        isQueuedLibraryRefreshHard = false
+        queuedLibraryRefreshPriority = nil
+        isLibraryRefreshInFlight = true
+        isInFlightLibraryRefreshHard = hard
+        Logger.info(hard ? "Starting queued hard refresh" : "Starting queued refresh")
+        performLibraryRefresh(hardRefresh: hard, priority: priority)
     }
 
-    private func performLibraryRefresh(hardRefresh: Bool) {
+    private func performLibraryRefresh(hardRefresh: Bool, priority: TaskPriority?) {
         Logger.info("Refreshing library...")
         
         actor ErrorTracker {
@@ -329,9 +355,13 @@ extension LibraryManager {
         let errorTracker = ErrorTracker()
         let group = DispatchGroup()
 
-        Task {
+        Task(priority: priority) {
             // Filter folders that need refreshing
             let refreshPlan = await determineFoldersToRefresh(hardRefresh: hardRefresh)
+            // From here a normal call queues a follow-up instead of joining this refresh
+            await MainActor.run { [weak self] in
+                self?.hasInFlightLibraryRefreshChosenFolders = true
+            }
             let foldersToRefresh = refreshPlan.folders
             for folderName in refreshPlan.unavailableFolderNames {
                 await errorTracker.setError(folder: folderName)
@@ -442,7 +472,7 @@ extension LibraryManager {
                 // unstamped artists). No-op when nothing's missing or the feature's off.
                 if let self { ArtistBioManager.shared.fetchMissingArtistImages(using: self) }
 
-                // Run the completions (and any queued hard refresh) once the library is current
+                // Run the completions (or start the queued follow-up) once the library is current
                 self?.finishLibraryRefresh()
             }
 

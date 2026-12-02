@@ -46,7 +46,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
     private var state = LinkedPlaylistFolderState()
     private var folderURL: URL?                // resolved and accessed for the app's lifetime
     private var syncTask: Task<Void, Never>?
-    private var generation: UInt64 = 0         // bumped by choose and unlink, so a running pass's results are dropped
+    private var generation: UInt64 = 0         // bumped by choose and unlink, so a running pass's or launch load's results are dropped
     private var syncAfterCurrent = false       // a folder was chosen while a sync ran
     private var forgottenDuringSync = Set<String>()
     private let saveQueue = DispatchQueue(label: "org.petrichor.linked-playlist-folder", qos: .utility)
@@ -61,6 +61,9 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         guard self.libraryManager == nil else { return }
         self.libraryManager = libraryManager
         self.playlistManager = playlistManager
+        // Choose and unlink bump the generation; after each await below, a change means the user acted
+        // meanwhile, so the loaded or resolved result is stale and dropped
+        let startGeneration = generation
 
         Task(priority: .utility) { [weak self] in
             let loaded = await Task.detached(priority: .utility) { () -> (LinkedPlaylistFolderStore, LinkedPlaylistFolderState)? in
@@ -69,12 +72,25 @@ final class LinkedPlaylistFolderSync: ObservableObject {
                 return (store, store.load())
             }.value
             guard let self, let (store, loadedState) = loaded else { return }
+            guard self.generation == startGeneration else {
+                // A link saved through its own store. An unlink before any store existed couldn't save,
+                // so its cleared state is written now, or the stale link would come back next launch.
+                if self.store == nil {
+                    self.store = store
+                    if self.state.folderBookmark == nil { self.saveState() }
+                }
+                return
+            }
             self.store = store
             self.state = loadedState
             guard let bookmark = loadedState.folderBookmark else { return }
 
             self.publish()
             let resolved = await Task.detached(priority: .utility) { Self.resolveFolderBookmark(bookmark) }.value
+            guard self.generation == startGeneration, self.state.folderBookmark == bookmark else {
+                resolved?.url.stopAccessingSecurityScopedResource()
+                return
+            }
             guard let resolved else {
                 Logger.warning("Linked playlist folder bookmark could not be resolved")
                 self.lastSyncSummary = Message.folderUnavailable
@@ -85,6 +101,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
             }
 
             await self.waitForFirstWindow()
+            guard self.generation == startGeneration else { return }
             self.requestSync(.launch)
         }
     }
@@ -115,8 +132,9 @@ final class LinkedPlaylistFolderSync: ObservableObject {
 
     /// Stops access and clears the link and every file record. Playlists are kept.
     func unlinkFolder() {
-        guard state.folderBookmark != nil || folderURL != nil else { return }
+        // Bumped even when nothing is loaded yet, so a launch load still in flight can't bring the link back
         invalidateRunningSync()
+        guard state.folderBookmark != nil || folderURL != nil else { return }
         syncAfterCurrent = false
         folderURL?.stopAccessingSecurityScopedResource()
         folderURL = nil
@@ -130,7 +148,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         let standardized = url.standardizedFileURL
         let bookmark = await Task.detached(priority: .userInitiated) {
             try? standardized.bookmarkData(
-                options: [.withSecurityScope],
+                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
@@ -159,7 +177,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         adoptResolvedFolder((resolved.url, resolved.refreshedBookmark ?? bookmark))
         saveState()
         publish()
-        Logger.info("Linked playlist folder set to \(resolved.url.path)")
+        Logger.info("Linked playlist folder set to \(resolved.url.lastPathComponent)")
 
         if isSyncing {
             syncAfterCurrent = true
@@ -209,21 +227,23 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         isSyncing = true
         let expected = generation
         Logger.info("Linked playlist sync (\(trigger)): refreshing library first")
-        libraryManager.refreshLibrary { [weak self] in
+        libraryManager.refreshLibrary(priority: trigger == .launch ? .utility : nil) { [weak self] in
             guard let self else { return }
             guard self.generation == expected else {
                 self.finishSync()
                 return
             }
-            self.runPass(folderURL: folderURL, only: nil, allowLargeChanges: false, expected: expected)
+            self.runPass(folderURL: folderURL, only: nil, expected: expected)
         }
     }
 
-    /// Re-applies one refused file with the safeguards off. No library refresh. Ignored while a sync runs.
+    /// Re-applies one refused file with the safeguards off, only if its bytes still match the refused
+    /// ones (the pass checks `refusedHash` in the record snapshot). No library refresh. Ignored while a sync runs.
     func applyAnyway(_ name: String) {
-        guard !isSyncing, let folderURL, playlistManager != nil, state.files[name] != nil else { return }
+        guard !isSyncing, let folderURL, playlistManager != nil,
+              let record = state.files[name], record.status == .failed, record.canApplyAnyway else { return }
         isSyncing = true
-        runPass(folderURL: folderURL, only: name, allowLargeChanges: true, expected: generation)
+        runPass(folderURL: folderURL, only: name, expected: generation)
     }
 
     /// Drops one record. Its playlist is kept.
@@ -234,13 +254,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         publish()
     }
 
-    /// The linked file for a playlist, for the header indicator. Nil when the playlist isn't linked
-    /// or its file is gone.
-    func linkedFileName(for playlistID: UUID) -> String? {
-        linkedPlaylistFiles[playlistID]
-    }
-
-    private func runPass(folderURL: URL, only: String?, allowLargeChanges: Bool, expected: UInt64) {
+    private func runPass(folderURL: URL, only: String?, expected: UInt64) {
         guard let playlistManager else {
             finishSync()
             return
@@ -256,7 +270,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
             editablePlaylistIDs: Set(editable.map(\.id)),
             nameCandidates: nameCandidates,
             only: only,
-            allowLargeChanges: allowLargeChanges
+            libraryTrackCount: libraryManager?.totalTrackCount
         )
 
         syncTask = Task(priority: .utility) { [weak self] in
@@ -342,7 +356,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         let editablePlaylistIDs: Set<UUID>
         let nameCandidates: [String: PlaylistRef]   // lower-cased name to the first matching playlist
         let only: String?                           // Apply Anyway: this file alone, no listing
-        let allowLargeChanges: Bool
+        let libraryTrackCount: Int?                 // in-memory count after the refresh; nil if unknown
     }
 
     private struct PassOutput: Sendable {
@@ -389,9 +403,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
             }
             for name in duplicates {
                 var record = output.files[name] ?? LinkedPlaylistFileState()
-                record.status = .failed
-                record.message = Message.duplicateName
-                record.canApplyAnyway = false
+                markFailed(&record, message: Message.duplicateName)
                 record.lastAttempt = now
                 output.files[name] = record
                 output.skipped += 1
@@ -410,9 +422,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
             do {
                 data = try PlaylistManager.loadPlaylistFileData(at: input.folderURL.appendingPathComponent(name))
             } catch {
-                record.status = .failed
-                record.message = error.localizedDescription
-                record.canApplyAnyway = false
+                markFailed(&record, message: error.localizedDescription)
                 output.files[name] = record
                 output.skipped += 1
                 continue
@@ -421,15 +431,26 @@ final class LinkedPlaylistFolderSync: ObservableObject {
 
             let linkedExists = previous?.playlistID.map { editableIDs.contains($0) } ?? false
             var target: UUID?
+            var allowLargeChanges = false
+            var recheckedAfterChange = false
             if input.only != nil {
                 target = linkedExists ? previous?.playlistID : nil
+                allowLargeChanges = LinkedPlaylistFolderLogic.allowLargeChangesForApplyAnyway(
+                    record: previous,
+                    currentHash: hash
+                )
+                recheckedAfterChange = !allowLargeChanges && previous?.refusedHash != nil
             } else {
                 switch LinkedPlaylistFolderLogic.decide(
                     record: previous,
                     contentHash: hash,
-                    linkedPlaylistExists: linkedExists
+                    linkedPlaylistExists: linkedExists,
+                    libraryTrackCount: input.libraryTrackCount
                 ) {
                 case .skipUnchanged:
+                    if LinkedPlaylistFolderLogic.clearFileMissing(&record) {
+                        output.files[name] = record
+                    }
                     continue
                 case .apply(let targetPlaylistID):
                     target = targetPlaylistID
@@ -446,13 +467,15 @@ final class LinkedPlaylistFolderSync: ObservableObject {
                 continue
             }
 
+            // No stored playlist ID: a name match is adopted, and the import refuses to drop its tracks
             var outcome = await playlistManager.importPlaylistFromAutomation(
                 data: data,
                 playlistName: playlistName,
                 sourceDirectory: input.folderURL,
                 replaceExisting: true,
-                allowLargeChanges: input.allowLargeChanges,
-                targetPlaylistID: target
+                allowLargeChanges: allowLargeChanges,
+                targetPlaylistID: target,
+                adoptingUnlinkedPlaylist: previous?.playlistID == nil
             )
 
             if target != nil, case M3UImportError.linkedPlaylistNotFound? = outcome.result.error {
@@ -469,14 +492,15 @@ final class LinkedPlaylistFolderSync: ObservableObject {
                     playlistName: playlistName,
                     sourceDirectory: input.folderURL,
                     replaceExisting: true,
-                    allowLargeChanges: input.allowLargeChanges,
-                    targetPlaylistID: nil
+                    allowLargeChanges: allowLargeChanges,
+                    targetPlaylistID: nil,
+                    adoptingUnlinkedPlaylist: false
                 )
             }
 
             let result = outcome.result
             if let error = result.error {
-                markFailed(&record, message: error.localizedDescription, canApplyAnyway: isSafeguardRefusal(error))
+                markFailed(&record, message: error.localizedDescription, refusedHash: isSafeguardRefusal(error) ? hash : nil)
                 output.skipped += 1
             } else if result.tracksAdded == 0 {
                 let total = result.totalTracksInFile
@@ -489,13 +513,18 @@ final class LinkedPlaylistFolderSync: ObservableObject {
                 }
                 record.appliedHash = hash
                 record.lastMissingCount = result.tracksMissing.count
+                record.libraryTrackCountAtApply = input.libraryTrackCount
                 record.status = .synced
                 record.canApplyAnyway = false
+                record.refusedHash = nil
                 record.message = LinkedPlaylistFolderLogic.appliedMessage(
                     recreated: recreated,
                     missingCount: result.tracksMissing.count
                 )
                 output.updated += 1
+            }
+            if recheckedAfterChange, let message = record.message {
+                record.message = LinkedPlaylistFolderLogic.recheckedMessage(message)
             }
             output.files[name] = record
         }
@@ -534,15 +563,17 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         return isLinkedElsewhere ? candidate.name : nil
     }
 
-    /// Keeps `appliedHash`, so the next sync retries the file.
+    /// Keeps `appliedHash`, so the next sync retries the file. A safeguard refusal passes the refused
+    /// bytes' hash, which offers Apply Anyway for exactly that content.
     nonisolated private static func markFailed(
         _ record: inout LinkedPlaylistFileState,
         message: String,
-        canApplyAnyway: Bool = false
+        refusedHash: String? = nil
     ) {
         record.status = .failed
         record.message = message
-        record.canApplyAnyway = canApplyAnyway
+        record.canApplyAnyway = refusedHash != nil
+        record.refusedHash = refusedHash
     }
 
     /// A Replace safeguard stopped the change; Apply Anyway turns the safeguards off.
@@ -576,12 +607,13 @@ final class LinkedPlaylistFolderSync: ObservableObject {
     }
 
     /// Resolves the bookmark and starts security-scoped access, kept open for the app's lifetime.
-    /// A stale bookmark is re-created while access is open. Nil when the folder can't be reached.
+    /// A stale bookmark is re-created (read-only) while access is open. Never shows a mount or login
+    /// prompt. Nil when the folder can't be reached. Read-write bookmarks from earlier builds still resolve.
     nonisolated private static func resolveFolderBookmark(_ bookmark: Data) -> (url: URL, refreshedBookmark: Data?)? {
         var isStale = false
         guard let resolved = try? URL(
             resolvingBookmarkData: bookmark,
-            options: [.withSecurityScope],
+            options: [.withSecurityScope, .withoutUI, .withoutMounting],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         ) else { return nil }
@@ -589,7 +621,7 @@ final class LinkedPlaylistFolderSync: ObservableObject {
         guard url.startAccessingSecurityScopedResource() else { return nil }
         guard isStale else { return (url, nil) }
         let refreshed = try? url.bookmarkData(
-            options: [.withSecurityScope],
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )

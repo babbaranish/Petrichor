@@ -465,13 +465,15 @@ extension DatabaseManager {
     /// removes tracks not in the list, appends new ones and sets every position. Kept rows
     /// retain their dateAdded. `validate` sees the current membership inside the transaction
     /// and can throw to stop before anything is written; any error rolls back the whole
-    /// replace. Returns how many tracks were added and removed.
+    /// replace. Returns how many tracks were added and removed, and `unchanged` when the
+    /// playlist already had exactly these tracks at these positions: then nothing is
+    /// written and date_modified is left alone.
     @discardableResult
     func replacePlaylistTracks(
         playlistId: UUID,
         orderedTrackIds: [Int64],
         validate: @escaping @Sendable (_ currentTrackIds: Set<Int64>) throws -> Void = { _ in }
-    ) async throws -> (added: Int, removed: Int) {
+    ) async throws -> (added: Int, removed: Int, unchanged: Bool) {
         try await dbQueue.write { db in
             let pid = playlistId.uuidString
 
@@ -485,6 +487,13 @@ extension DatabaseManager {
             // One row per track, first occurrence wins (playlist_id + track_id is the key)
             var seen = Set<Int64>()
             let uniqueTrackIds = orderedTrackIds.filter { seen.insert($0).inserted }
+
+            // Nothing added, removed or moved
+            if uniqueTrackIds.count == currentPositions.count,
+               uniqueTrackIds.enumerated().allSatisfy({ index, trackId in currentPositions[trackId] == index }) {
+                return (0, 0, true)
+            }
+
             let removedIds = Set(currentPositions.keys).subtracting(seen)
 
             if !removedIds.isEmpty {
@@ -519,7 +528,7 @@ extension DatabaseManager {
                 try PlaylistTrack.insertMany(newRows, db: db)
             }
             try self.touchPlaylistModified(pid, db: db, date: now)
-            return (newRows.count, removedIds.count)
+            return (newRows.count, removedIds.count, false)
         }
     }
 

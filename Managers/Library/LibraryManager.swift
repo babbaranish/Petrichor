@@ -107,11 +107,18 @@ class LibraryManager: ObservableObject {
     /// runs joins it, and its completion runs when that refresh finishes.
     internal var isLibraryRefreshInFlight = false
     internal var isInFlightLibraryRefreshHard = false
+    /// Set once the running refresh has chosen which folders to scan. A normal call after that
+    /// can't just join (a folder it changed may already have been skipped), so it queues a follow-up.
+    internal var hasInFlightLibraryRefreshChosenFolders = false
     internal var pendingLibraryRefreshCompletions: [() -> Void] = []
-    /// A hard refresh requested while a normal one runs isn't downgraded: one hard refresh is
-    /// queued to run after it, and these completions run when that follow-up finishes.
-    internal var isHardLibraryRefreshQueued = false
-    internal var queuedHardLibraryRefreshCompletions: [() -> Void] = []
+    /// At most one follow-up refresh is queued behind the running one: hard when a hard refresh
+    /// was asked for during a normal one, otherwise normal when a normal call came in after folder
+    /// selection. Later calls coalesce into it. Its completions, and the finished refresh's, run
+    /// when it finishes.
+    internal var isLibraryRefreshQueued = false
+    internal var isQueuedLibraryRefreshHard = false
+    internal var queuedLibraryRefreshPriority: TaskPriority?
+    internal var queuedLibraryRefreshCompletions: [() -> Void] = []
 
     // Database manager
     let databaseManager: DatabaseManager

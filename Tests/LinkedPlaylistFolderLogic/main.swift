@@ -22,42 +22,100 @@ let hash = "h"
 
 // MARK: decide
 
-check(Logic.decide(record: nil, contentHash: hash, linkedPlaylistExists: false) == .apply(targetPlaylistID: nil),
+check(Logic.decide(record: nil, contentHash: hash, linkedPlaylistExists: false, libraryTrackCount: 100) == .apply(targetPlaylistID: nil),
       "no record applies and creates the playlist")
 
 let noIDRecord = LinkedPlaylistFileState(playlistID: nil, appliedHash: hash)
-check(Logic.decide(record: noIDRecord, contentHash: hash, linkedPlaylistExists: false) == .apply(targetPlaylistID: nil),
+check(Logic.decide(record: noIDRecord, contentHash: hash, linkedPlaylistExists: false, libraryTrackCount: 100) == .apply(targetPlaylistID: nil),
       "record without a playlist ID applies and creates the playlist")
 
 let goneRecord = LinkedPlaylistFileState(playlistID: linkedID, appliedHash: hash)
-check(Logic.decide(record: goneRecord, contentHash: hash, linkedPlaylistExists: false) == .apply(targetPlaylistID: nil),
+check(Logic.decide(record: goneRecord, contentHash: hash, linkedPlaylistExists: false, libraryTrackCount: 100) == .apply(targetPlaylistID: nil),
       "deleted playlist is recreated even when the hash is unchanged")
 
 let syncedRecord = LinkedPlaylistFileState(playlistID: linkedID, appliedHash: hash)
-check(Logic.decide(record: syncedRecord, contentHash: hash, linkedPlaylistExists: true) == .skipUnchanged,
+check(Logic.decide(record: syncedRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .skipUnchanged,
       "same hash with no missing tracks is skipped")
 
 var missingRecord = syncedRecord
 missingRecord.lastMissingCount = 3
-check(Logic.decide(record: missingRecord, contentHash: hash, linkedPlaylistExists: true) == .apply(targetPlaylistID: linkedID),
-      "same hash with missing tracks is applied again")
+check(Logic.decide(record: missingRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .apply(targetPlaylistID: linkedID),
+      "same hash with missing tracks and no stored library count is applied again")
 
-check(Logic.decide(record: syncedRecord, contentHash: "other", linkedPlaylistExists: true) == .apply(targetPlaylistID: linkedID),
+var missingCountedRecord = missingRecord
+missingCountedRecord.libraryTrackCountAtApply = 100
+check(Logic.decide(record: missingCountedRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .skipUnchanged,
+      "same hash with missing tracks is skipped when the library track count is unchanged")
+check(Logic.decide(record: missingCountedRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 101) == .apply(targetPlaylistID: linkedID),
+      "same hash with missing tracks is applied again when the library track count changed")
+check(Logic.decide(record: missingCountedRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: nil) == .apply(targetPlaylistID: linkedID),
+      "same hash with missing tracks is applied again when the current library count is unknown")
+check(Logic.decide(record: missingCountedRecord, contentHash: "other", linkedPlaylistExists: true, libraryTrackCount: 100) == .apply(targetPlaylistID: linkedID),
+      "changed hash is applied even when the library track count is unchanged")
+var failedCountedRecord = missingCountedRecord
+failedCountedRecord.status = .failed
+check(Logic.decide(record: failedCountedRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .apply(targetPlaylistID: linkedID),
+      "failed record is retried even when the library track count is unchanged")
+
+check(Logic.decide(record: syncedRecord, contentHash: "other", linkedPlaylistExists: true, libraryTrackCount: 100) == .apply(targetPlaylistID: linkedID),
       "changed hash is applied to the linked playlist")
 
 var failedRecord = syncedRecord
 failedRecord.status = .failed
-check(Logic.decide(record: failedRecord, contentHash: hash, linkedPlaylistExists: true) == .apply(targetPlaylistID: linkedID),
+check(Logic.decide(record: failedRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .apply(targetPlaylistID: linkedID),
       "failed record with same hash is retried")
 
 var missingFileRecord = syncedRecord
 missingFileRecord.status = .fileMissing
-check(Logic.decide(record: missingFileRecord, contentHash: hash, linkedPlaylistExists: true) == .skipUnchanged,
+check(Logic.decide(record: missingFileRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .skipUnchanged,
       "file-missing record with unchanged content is not re-applied")
 
 let neverAppliedRecord = LinkedPlaylistFileState(playlistID: linkedID, appliedHash: nil, status: .failed)
-check(Logic.decide(record: neverAppliedRecord, contentHash: hash, linkedPlaylistExists: true) == .apply(targetPlaylistID: linkedID),
+check(Logic.decide(record: neverAppliedRecord, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .apply(targetPlaylistID: linkedID),
       "failed first apply keeps its playlist ID and retries")
+
+// MARK: Apply Anyway
+
+var refusedRecord = syncedRecord
+refusedRecord.status = .failed
+refusedRecord.canApplyAnyway = true
+refusedRecord.refusedHash = "H1"
+check(Logic.allowLargeChangesForApplyAnyway(record: refusedRecord, currentHash: "H2") == false,
+      "Apply Anyway keeps the safeguards on when the file changed since the refusal")
+check(Logic.allowLargeChangesForApplyAnyway(record: refusedRecord, currentHash: "H1") == true,
+      "Apply Anyway turns the safeguards off for the refused content")
+var syncedWithRefusedHash = refusedRecord
+syncedWithRefusedHash.status = .synced
+check(Logic.allowLargeChangesForApplyAnyway(record: syncedWithRefusedHash, currentHash: "H1") == false,
+      "Apply Anyway keeps the safeguards on for a record that isn't failed")
+var notOffered = refusedRecord
+notOffered.canApplyAnyway = false
+check(Logic.allowLargeChangesForApplyAnyway(record: notOffered, currentHash: "H1") == false,
+      "Apply Anyway keeps the safeguards on when it wasn't offered")
+var legacyRefused = refusedRecord
+legacyRefused.refusedHash = nil
+check(Logic.allowLargeChangesForApplyAnyway(record: legacyRefused, currentHash: "H1") == false,
+      "Apply Anyway keeps the safeguards on when no refused hash was stored")
+check(Logic.allowLargeChangesForApplyAnyway(record: nil, currentHash: "H1") == false,
+      "Apply Anyway keeps the safeguards on with no record")
+check(Logic.recheckedMessage("Updated") == "File changed since the check, so it was checked again. Updated",
+      "rechecked message text")
+
+// MARK: clearFileMissing
+
+var returned = syncedRecord
+returned.status = .fileMissing
+returned.message = Logic.fileMissingMessage
+check(Logic.decide(record: returned, contentHash: hash, linkedPlaylistExists: true, libraryTrackCount: 100) == .skipUnchanged
+        && Logic.clearFileMissing(&returned),
+      "file-missing record whose file returned unchanged is skipped and cleared")
+check(returned.status == .synced && returned.message == nil && !returned.canApplyAnyway && returned.refusedHash == nil,
+      "cleared record is synced with no message")
+check(returned.playlistID == linkedID && returned.appliedHash == hash, "cleared record keeps its playlist and hash")
+var alreadySynced = syncedRecord
+alreadySynced.message = "Updated"
+check(!Logic.clearFileMissing(&alreadySynced) && alreadySynced.message == "Updated",
+      "clearFileMissing leaves a synced record alone")
 
 // MARK: selectFiles
 
@@ -85,7 +143,8 @@ check(Logic.maxFiles == 200, "maxFiles is 200")
 var state = LinkedPlaylistFolderState()
 let keptID = UUID()
 state.files = [
-    "Kept.m3u": LinkedPlaylistFileState(playlistID: keptID, appliedHash: hash),
+    "Kept.m3u": LinkedPlaylistFileState(playlistID: keptID, appliedHash: hash, status: .failed,
+                                        canApplyAnyway: true, refusedHash: "H1"),
     "Gone.m3u": LinkedPlaylistFileState(playlistID: UUID(), appliedHash: hash),
     "Never.m3u": LinkedPlaylistFileState(playlistID: nil, appliedHash: nil, status: .failed),
     "Here.m3u": LinkedPlaylistFileState(playlistID: linkedID, appliedHash: hash)
@@ -96,6 +155,7 @@ check(state.files["Here.m3u"]?.status == .synced, "present file keeps its status
 check(state.files["Kept.m3u"]?.status == .fileMissing, "missing file with a live playlist is marked fileMissing")
 check(state.files["Kept.m3u"]?.playlistID == keptID, "missing file keeps its playlist ID")
 check(state.files["Kept.m3u"]?.canApplyAnyway == false, "missing file has no Apply Anyway")
+check(state.files["Kept.m3u"]?.refusedHash == nil, "missing file drops its refused hash")
 check(state.files["Kept.m3u"]?.message == "File not found, playlist kept", "missing file gets the File not found message")
 check(state.files["Gone.m3u"] == nil, "missing file whose playlist is gone is dropped")
 check(state.files["Never.m3u"] == nil, "missing file that never had a playlist is dropped")
@@ -137,7 +197,9 @@ saved.files["A.m3u"] = LinkedPlaylistFileState(
     status: .failed,
     message: "Refused",
     canApplyAnyway: true,
-    lastAttempt: Date(timeIntervalSince1970: 1_800_000_100)
+    lastAttempt: Date(timeIntervalSince1970: 1_800_000_100),
+    refusedHash: "H1",
+    libraryTrackCountAtApply: 42
 )
 
 do {
@@ -145,6 +207,34 @@ do {
     check(store.load() == saved, "save then load round-trips the state")
 } catch {
     check(false, "save throws \(error)")
+}
+
+var unsafeKeys = saved
+for key in ["../Escape.m3u", "Sub/Inner.m3u", ".", "..", ".hidden.m3u", ""] {
+    unsafeKeys.files[key] = LinkedPlaylistFileState(playlistID: UUID(), appliedHash: hash)
+}
+do {
+    try store.save(unsafeKeys)
+    check(store.load().files.keys.sorted() == ["A.m3u"], "load drops record keys that aren't a plain file name")
+} catch {
+    check(false, "save throws \(error)")
+}
+check(Logic.isSafeFileKey("Hard Techno.m3u") && !Logic.isSafeFileKey("a/b.m3u") && !Logic.isSafeFileKey("..")
+        && !Logic.isSafeFileKey(".") && !Logic.isSafeFileKey(".x.m3u") && !Logic.isSafeFileKey(""),
+      "isSafeFileKey accepts a plain name and rejects paths, dot names and empty")
+
+let legacyJSON = """
+{"version":1,"files":{"Old.m3u":{"playlistID":"\(linkedID.uuidString)","appliedHash":"h","lastMissingCount":2,
+"status":"failed","canApplyAnyway":true}}}
+"""
+do {
+    try Data(legacyJSON.utf8).write(to: storeURL)
+    let legacy = store.load().files["Old.m3u"]
+    check(legacy?.playlistID == linkedID && legacy?.canApplyAnyway == true
+            && legacy?.refusedHash == nil && legacy?.libraryTrackCountAtApply == nil,
+          "state from an earlier build decodes with the new fields as nil")
+} catch {
+    check(false, "could not write legacy fixture \(error)")
 }
 
 do {

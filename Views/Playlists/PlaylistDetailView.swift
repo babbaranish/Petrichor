@@ -617,8 +617,8 @@ private struct LinkedPlaylistLabel: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(String(localized: """
-                        Updated from this file when Petrichor opens or on Sync Now. \
-                        Edits made here are replaced on the next sync.
+                        Updated from this file when it changes, checked when Petrichor opens or on Sync Now. \
+                        Edits made here are replaced when the file is next applied.
                         """))
             }
         }

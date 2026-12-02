@@ -744,16 +744,20 @@ extension DatabaseManager {
         }
     }
 
-    /// Find a track by its file path
+    /// Find a track by its file path. Lightweight columns only: `Track` never reads the
+    /// artwork blob, so `SELECT *` would load it for nothing.
     func findTrackByPath(_ path: String) async -> Track? {
         do {
             return try await dbQueue.read { db in
                 if let track = try Track
+                    .select(Track.lightweightSelection)
                     .filter(Track.Columns.path == path)
                     .fetchOne(db) {
                     return track
                 }
+                // Scans the table (the path index is case-sensitive), so only after the exact lookup misses
                 return try Track
+                    .select(Track.lightweightSelection)
                     .filter(Track.Columns.path.collating(.nocase) == path)
                     .fetchOne(db)
             }
@@ -763,14 +767,34 @@ extension DatabaseManager {
         }
     }
 
-    /// Find a track by its file name
+    /// Find tracks by file name, case-insensitively. Keyed by lowercased file name; names
+    /// shared by more than one track are left out.
     func findTracksByFilenames(_ filenames: [String]) async -> [String: Track] {
         do {
             return try await dbQueue.read { db in
-                let lowercasedFilenames = filenames.map { $0.lowercased() }
-                let tracks = try Track
-                    .filter(lowercasedFilenames.contains(Track.Columns.filename.lowercased))
-                    .fetchAll(db)
+                let lowercasedFilenames = Set(filenames.map { $0.lowercased() })
+                // SQLite's LOWER only folds ASCII, so it matches Swift's lowercased() for ASCII
+                // names and can use idx_tracks_filename_lower. Other names keep the Swift
+                // function, which scans the table.
+                let asciiFilenames = lowercasedFilenames.filter { $0.allSatisfy(\.isASCII) }
+                let otherFilenames = lowercasedFilenames.subtracting(asciiFilenames)
+
+                var tracks: [Track] = []
+                if !asciiFilenames.isEmpty {
+                    let lowerFilename = SQL("LOWER(\(Track.Columns.filename))").sqlExpression
+                    tracks += try Track
+                        .select(Track.lightweightSelection)
+                        .filter(asciiFilenames.contains(lowerFilename))
+                        .fetchAll(db)
+                }
+                if !otherFilenames.isEmpty {
+                    // Disjoint from the ASCII rows: their stored names lowercase to ASCII
+                    tracks += try Track
+                        .select(Track.lightweightSelection)
+                        .filter(otherFilenames.contains(Track.Columns.filename.lowercased))
+                        .fetchAll(db)
+                }
+
                 var result: [String: Track] = [:]
                 var ambiguous: Set<String> = []
                 for track in tracks {

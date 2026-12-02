@@ -8,12 +8,29 @@ Based on Petrichor v1.7.3. Changes:
 | Change | Why |
 |---|---|
 | **"Import Playlist" Shortcuts action** with an "If Playlist Exists: Replace" option | I keep my M3U playlists in `~/Music/Playlists` and update them with my own tool. Petrichor copies a playlist when you import it, so changes to the file never reach the app, and importing it again creates "Name 2". This action updates the existing playlist in place, keeping its pin, position and artwork, so a script can run `shortcuts run` to keep Petrichor up to date. Upstream declined automatic playlist syncing ([#253](https://github.com/kushalpandya/Petrichor/issues/253)). This action runs only when you trigger it. |
+| **Linked playlist folder** (Settings > Library) | Point it at a folder of `.m3u` files, and each file is kept as a playlist. When Petrichor opens, and when you click Sync Now, it refreshes your library folders first, so new downloads are included, then updates only the playlists whose files changed. No Shortcuts are needed. It's off unless you choose a folder, and there's no background watching. Upstream declined this kind of syncing for the official app ([#253](https://github.com/kushalpandya/Petrichor/issues/253)). |
 | **Own app identity**: bundle ID `com.babbaranish.Petrichor`, name "Petrichor (Anish)" | Runs alongside the official app with its own library, settings and sandbox container, so neither app touches the other's data. |
 | **Violet app icon** (`Resources/AppIconAnish.icon`) | Makes it easy to tell apart from the official app in the Dock. |
 | **Updates turned off** (Sparkle never starts, and the update menu item and setting are hidden) | An official update would replace this build and remove these changes. Updating means pulling upstream changes and rebuilding. |
 | **URL scheme `petrichor-anish://`** | Keeps the two apps from receiving each other's links, such as the Last.fm sign-in callback. |
 
 Everything else is unchanged from upstream. Credit for the app goes to Kushal Pandya and the Petrichor contributors.
+
+### Using the linked playlist folder
+
+1. Add your music folder to the library in **Settings > Library**.
+2. In the **Linked Playlist Folder** section, click **Choose...** and pick your playlists folder (for example `~/Music/Playlists`). The first sync starts right away.
+3. Afterwards, playlists update automatically each time Petrichor opens, or when you click **Sync Now**.
+
+How it behaves:
+
+- One playlist per `.m3u` or `.m3u8` file in the folder (top level only, up to 200 files). Entries can be relative to the folder, such as `../Music/Song.flac`.
+- A playlist is linked to its file by ID, so you can rename the playlist in Petrichor. Linked playlists show "Linked to Name.m3u" in their header.
+- Removing or renaming a file never deletes a playlist. Its row says "File not found, playlist kept" and has a **Forget** button.
+- A linked playlist you delete in Petrichor is recreated on the next sync while its file still exists.
+- Safety checks: a file that would remove most of a playlist, or would take over an existing playlist that has other songs, is skipped and shown with an **Apply Anyway** button. Apply Anyway only applies the exact version of the file you saw refused.
+- Edits you make to a linked playlist inside Petrichor are replaced when its file next changes.
+- Performance: nothing runs unless a folder is linked. A sync runs in the background at low priority, and unchanged files are only read and compared.
 
 ### Using the Import Playlist action
 
