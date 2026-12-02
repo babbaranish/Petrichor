@@ -461,6 +461,68 @@ extension DatabaseManager {
         }
     }
 
+    /// Replace a playlist's tracks with `orderedTrackIds`, in that order, in a single write:
+    /// removes tracks not in the list, appends new ones and sets every position. Kept rows
+    /// retain their dateAdded. `validate` sees the current membership inside the transaction
+    /// and can throw to stop before anything is written; any error rolls back the whole
+    /// replace. Returns how many tracks were added and removed.
+    @discardableResult
+    func replacePlaylistTracks(
+        playlistId: UUID,
+        orderedTrackIds: [Int64],
+        validate: @escaping @Sendable (_ currentTrackIds: Set<Int64>) throws -> Void = { _ in }
+    ) async throws -> (added: Int, removed: Int) {
+        try await dbQueue.write { db in
+            let pid = playlistId.uuidString
+
+            let currentPositions = try PlaylistTrack
+                .filter(PlaylistTrack.Columns.playlistId == pid)
+                .fetchAll(db)
+                .reduce(into: [Int64: Int]()) { dict, row in dict[row.trackId] = row.position }
+
+            try validate(Set(currentPositions.keys))
+
+            // One row per track, first occurrence wins (playlist_id + track_id is the key)
+            var seen = Set<Int64>()
+            let uniqueTrackIds = orderedTrackIds.filter { seen.insert($0).inserted }
+            let removedIds = Set(currentPositions.keys).subtracting(seen)
+
+            if !removedIds.isEmpty {
+                try PlaylistTrack
+                    .filter(PlaylistTrack.Columns.playlistId == pid)
+                    .filter(removedIds.contains(PlaylistTrack.Columns.trackId))
+                    .deleteAll(db)
+            }
+
+            let now = Date()
+            var newRows: [PlaylistTrack] = []
+            for (index, trackId) in uniqueTrackIds.enumerated() {
+                if let position = currentPositions[trackId] {
+                    if position != index {
+                        try db.execute(
+                            sql: "UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?",
+                            arguments: [index, pid, trackId]
+                        )
+                    }
+                } else {
+                    newRows.append(PlaylistTrack(
+                        playlistId: pid,
+                        trackId: trackId,
+                        position: index,
+                        // Stagger so the file order is preserved under a "date added" sort.
+                        dateAdded: now.addingTimeInterval(TimeInterval(newRows.count))
+                    ))
+                }
+            }
+
+            if !newRows.isEmpty {
+                try PlaylistTrack.insertMany(newRows, db: db)
+            }
+            try self.touchPlaylistModified(pid, db: db, date: now)
+            return (newRows.count, removedIds.count)
+        }
+    }
+
     /// Renumber a playlist's positions to a contiguous 0-based sequence in current order.
     /// Only rows whose position actually changes are updated.
     private func renumberPlaylistPositions(_ playlistId: String, db: Database) throws {

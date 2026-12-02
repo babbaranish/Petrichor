@@ -1,3 +1,38 @@
+> [!NOTE]
+> **This is a personal build of [Petrichor](https://github.com/kushalpandya/Petrichor) by Kushal Pandya, not the official app.** For the official app, use the [upstream releases](https://github.com/kushalpandya/Petrichor/releases/latest). Petrichor is MIT licensed, and the original copyright notice is kept in [LICENSE](LICENSE).
+
+## How this build differs from Petrichor
+
+Based on Petrichor v1.7.3. Changes:
+
+| Change | Why |
+|---|---|
+| **"Import Playlist" Shortcuts action** with an "If Playlist Exists: Replace" option | I keep my M3U playlists in `~/Music/Playlists` and update them with my own tool. Petrichor copies a playlist when you import it, so changes to the file never reach the app, and importing it again creates "Name 2". This action updates the existing playlist in place, keeping its pin, position and artwork, so a script can run `shortcuts run` to keep Petrichor up to date. Upstream declined automatic playlist syncing ([#253](https://github.com/kushalpandya/Petrichor/issues/253)). This action runs only when you trigger it. |
+| **Own app identity**: bundle ID `com.babbaranish.Petrichor`, name "Petrichor (Anish)" | Runs alongside the official app with its own library, settings and sandbox container, so neither app touches the other's data. |
+| **Violet app icon** (`Resources/AppIconAnish.icon`) | Makes it easy to tell apart from the official app in the Dock. |
+| **Updates turned off** (Sparkle never starts, and the update menu item and setting are hidden) | An official update would replace this build and remove these changes. Updating means pulling upstream changes and rebuilding. |
+| **URL scheme `petrichor-anish://`** | Keeps the two apps from receiving each other's links, such as the Last.fm sign-in callback. |
+
+Everything else is unchanged from upstream. Credit for the app goes to Kushal Pandya and the Petrichor contributors.
+
+### Using the Import Playlist action
+
+1. In Shortcuts, create a shortcut (for example "Sync Petrichor Playlist") that takes a file as input, gets its **File Path**, and runs **Import Playlist** with File = Shortcut Input, If Playlist Exists = **Replace** and Playlist Path = File Path.
+2. Make sure the folder with your music is added to the library in Petrichor (Anish).
+3. Run it from Terminal or a script:
+
+```sh
+shortcuts run "Sync Petrichor Playlist" -i "$HOME/Music/Playlists/Punjabi.m3u" -o -
+```
+
+The result is a short message such as "Updated Punjabi: 98 tracks, 2 not found in library". A playlist is never emptied: if no tracks are found, nothing changes.
+
+### Building it yourself
+
+Requires macOS 15 and Xcode. Open `Petrichor.xcodeproj` and build the Release configuration, or make a `.dmg` with `Scripts/build-installer.sh --bypass-notary` (needs `xcpretty` and `create-dmg`). The build isn't notarized, so the first time on another Mac, right-click the app and choose **Open**.
+
+---
+
 <img width="170" src=".github/assets/DefaultAppIcon.png" alt="Petrichor App Icon" align="left"/>
 
 <div>

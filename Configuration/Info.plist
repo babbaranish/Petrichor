@@ -6,7 +6,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>$(PRODUCT_NAME)</string>
+    <string>$(PETRICHOR_APP_NAME)</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIconFile</key>
@@ -18,7 +18,7 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>$(PRODUCT_NAME)</string>
+    <string>$(PETRICHOR_APP_NAME)</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -62,8 +62,9 @@
     <string>YPobXg0pi8vxrnsOk3ApMu2QF46GSFW68vwXjzuNEz4=</string>
     <key>SUFeedURL</key>
     <string>https://kushalpandya.github.io/Petrichor/appcast.xml</string>
+    <!-- Local build: updates disabled (the updater is never started, see AppInfo.updatesEnabled) -->
     <key>SUEnableAutomaticChecks</key>
-    <true/>
+    <false/>
     <key>SUEnableInstallerLauncherService</key>
     <true/>
     

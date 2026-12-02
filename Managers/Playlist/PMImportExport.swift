@@ -45,6 +45,84 @@ struct PlaylistImportResult {
     }
 }
 
+/// Limits for playlist files read by automation (Shortcuts). All are checked before
+/// anything changes. `maxLineLength` is in UTF-8 bytes.
+enum PlaylistImportLimits {
+    static let maxFileBytes = 5 * 1024 * 1024
+    static let maxEntries = 10_000
+    static let maxLineLength = 4096
+    static let allowedExtensions: Set<String> = ["m3u", "m3u8"]
+}
+
+/// Why a playlist file was refused before import. Messages name only the file, never its path.
+enum PlaylistFileError: Error, LocalizedError {
+    case notAFile(filename: String)
+    case unsupportedType(filename: String)
+    case tooLarge(filename: String)
+    case unreadable(filename: String)
+    case tooManyEntries(filename: String)
+    case lineTooLong(filename: String, line: Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .notAFile(let filename):
+            return "'\(filename)' isn't a file. Choose an .m3u or .m3u8 playlist file."
+        case .unsupportedType(let filename):
+            return "'\(filename)' isn't an .m3u or .m3u8 playlist file."
+        case .tooLarge(let filename):
+            let limit = PlaylistImportLimits.maxFileBytes / (1024 * 1024)
+            return "'\(filename)' is larger than \(limit) MB, the limit for playlist files. Nothing was changed."
+        case .unreadable(let filename):
+            return "Could not read '\(filename)'"
+        case .tooManyEntries(let filename):
+            let limit = PlaylistImportLimits.maxEntries.formatted()
+            return "'\(filename)' has more than \(limit) tracks, the limit for one playlist. Nothing was changed."
+        case .lineTooLong(let filename, let line):
+            let limit = PlaylistImportLimits.maxLineLength.formatted()
+            return "Line \(line) of '\(filename)' is longer than \(limit) characters, so it isn't a valid " +
+                "playlist entry. Nothing was changed."
+        }
+    }
+}
+
+/// Why a Replace from automation stopped. In every case the playlist is left unchanged.
+enum PlaylistReplaceError: Error, LocalizedError {
+    case tooFewMatched(matched: Int, total: Int)
+    case unknownSourceFolder(unmatched: Int, total: Int)
+    case tooManyRemoved(playlistName: String, removed: Int, current: Int)
+    case saveFailed(playlistName: String)
+
+    private static let allowHint = "Turn on Allow Large Changes to apply anyway."
+
+    var errorDescription: String? {
+        switch self {
+        case .tooFewMatched(let matched, let total):
+            return "Replace stopped: \(matched) of \(total) tracks matched. Nothing was changed. \(Self.allowHint)"
+        case .unknownSourceFolder(let unmatched, let total):
+            return "Replace stopped: \(unmatched) of \(total) tracks weren't found, and the playlist file's " +
+                "folder is unknown. Nothing was changed. Set Playlist Path to the file's full path, " +
+                "or turn on Allow Large Changes to apply anyway."
+        case .tooManyRemoved(let playlistName, let removed, let current):
+            return "Replace stopped: it would remove \(removed) of the \(current) tracks in \(playlistName). " +
+                "Nothing was changed. \(Self.allowHint)"
+        case .saveFailed(let playlistName):
+            return "Couldn't update \(playlistName). Nothing was changed. Try again."
+        }
+    }
+}
+
+/// Outcome of the Import Playlist Shortcuts action. `otherNameMatches` counts regular
+/// playlists that also matched the name but were left unchanged by a replace.
+struct PlaylistAutomationImportResult {
+    let result: PlaylistImportResult
+    let replacedExisting: Bool
+    let otherNameMatches: Int
+    /// Tracks in the playlist after the import. For Replace, the playlist's size after the
+    /// update (duplicate entries count once); for Create New, the matched entries, as the
+    /// menu import counts them. 0 when nothing changed.
+    let trackCount: Int
+}
+
 struct BulkImportResult {
     let results: [PlaylistImportResult]
     
@@ -309,6 +387,340 @@ extension PlaylistManager {
         return "\(baseName) \(highestNumber + 1)"
     }
     
+    // MARK: - Automation Import
+
+    /// Imports M3U data for the Import Playlist Shortcuts action. Without `replaceExisting`
+    /// this is the menu import, so a taken name gets a numbered copy. With it, the first
+    /// regular playlist named `playlistName` (case-insensitive, as the importer compares
+    /// names) has its tracks replaced in place, keeping its ID, pin, sidebar position and
+    /// artwork. Smart playlists are never matched. If none matches, one is created.
+    /// `sourceDirectory` is the playlist file's real folder, or nil when it is unknown (only a
+    /// copy was passed); Replace then stops if any entry is unmatched. `allowLargeChanges`
+    /// skips Replace's safeguards (see `replaceSafeguardError`).
+    func importPlaylistFromAutomation(
+        data: Data,
+        playlistName: String,
+        sourceDirectory: URL?,
+        replaceExisting: Bool,
+        allowLargeChanges: Bool = false
+    ) async -> PlaylistAutomationImportResult {
+        guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            Logger.error("Failed to decode '\(playlistName)' (tried UTF-8 and Latin-1)")
+            return Self.failedAutomationImport(
+                playlistName: playlistName,
+                error: M3UImportError.fileReadFailed(filename: playlistName)
+            )
+        }
+
+        let trackPaths: [String]
+        do {
+            trackPaths = try Self.validatedPlaylistEntries(content, filename: playlistName)
+        } catch {
+            Logger.error("Rejected '\(playlistName)': \(error.localizedDescription)")
+            return Self.failedAutomationImport(playlistName: playlistName, error: error)
+        }
+
+        let nameKey = playlistName.lowercased()
+        let replaceTargets = await MainActor.run {
+            playlists.filter { $0.type == .regular && $0.isContentEditable && $0.name.lowercased() == nameKey }
+        }
+
+        guard replaceExisting, let target = replaceTargets.first else {
+            // Create New, or Replace with nothing to replace. Replace keeps the exact name
+            // (no "Name 2") so the next run finds this playlist again.
+            var usedNames = Set<String>()
+            if !replaceExisting {
+                usedNames = Set(await fetchExistingPlaylistNames().map { $0.lowercased() })
+            }
+            let result = await processM3UContent(
+                content,
+                playlistName: playlistName,
+                usedNames: usedNames,
+                sourceDirectory: sourceDirectory
+            )
+            return PlaylistAutomationImportResult(
+                result: result,
+                replacedExisting: false,
+                otherNameMatches: 0,
+                trackCount: result.tracksAdded
+            )
+        }
+
+        let result = await replacePlaylistTracks(
+            target,
+            trackPaths: trackPaths,
+            sourceDirectory: sourceDirectory,
+            allowLargeChanges: allowLargeChanges
+        )
+        return PlaylistAutomationImportResult(
+            result: result,
+            replacedExisting: true,
+            otherNameMatches: replaceTargets.count - 1,
+            trackCount: result.tracksAdded
+        )
+    }
+
+    private static func failedAutomationImport(playlistName: String, error: Error) -> PlaylistAutomationImportResult {
+        let result = PlaylistImportResult(
+            playlistName: playlistName,
+            totalTracksInFile: 0,
+            tracksAdded: 0,
+            tracksMissing: [],
+            error: error
+        )
+        return PlaylistAutomationImportResult(result: result, replacedExisting: false, otherNameMatches: 0, trackCount: 0)
+    }
+
+    /// Reads a playlist file for automation. Requires a regular file with an .m3u or .m3u8
+    /// extension (case-insensitive) no larger than `PlaylistImportLimits.maxFileBytes`, all
+    /// checked before reading. Symlinks are resolved first. Blocking file IO: call it off
+    /// the main actor. The caller handles security-scoped access.
+    nonisolated static func loadPlaylistFileData(at url: URL) throws -> Data {
+        let filename = url.lastPathComponent
+        let resolvedURL = url.resolvingSymlinksInPath()
+        guard PlaylistImportLimits.allowedExtensions.contains(resolvedURL.pathExtension.lowercased()) else {
+            throw PlaylistFileError.unsupportedType(filename: filename)
+        }
+        return try loadCappedFileData(at: resolvedURL, filename: filename)
+    }
+
+    /// Reads a file whose type is already known (e.g. a Shortcuts File, which Shortcuts only
+    /// accepts as an M3U playlist): requires a regular file within the size limit, checked
+    /// before reading. Blocking file IO: call it off the main actor.
+    nonisolated static func loadCappedFileData(at url: URL, filename: String? = nil) throws -> Data {
+        let filename = filename ?? url.lastPathComponent
+        let resolvedURL = url.resolvingSymlinksInPath()
+
+        let values: URLResourceValues
+        do {
+            values = try resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        } catch {
+            throw PlaylistFileError.unreadable(filename: filename)
+        }
+        guard values.isRegularFile == true else {
+            throw PlaylistFileError.notAFile(filename: filename)
+        }
+        if let size = values.fileSize {
+            try validatePlaylistFileSize(size, filename: filename)
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: resolvedURL)
+        } catch {
+            throw PlaylistFileError.unreadable(filename: filename)
+        }
+        // The file can change between the check and the read
+        try validatePlaylistFileSize(data.count, filename: filename)
+        return data
+    }
+
+    /// Throws when `byteCount` is over `PlaylistImportLimits.maxFileBytes`. Use it for data
+    /// that arrives in memory (a Shortcuts File without a file URL).
+    nonisolated static func validatePlaylistFileSize(_ byteCount: Int, filename: String) throws {
+        guard byteCount <= PlaylistImportLimits.maxFileBytes else {
+            throw PlaylistFileError.tooLarge(filename: filename)
+        }
+    }
+
+    /// The track entries of M3U content (non-empty, non-comment lines, trimmed), refusing
+    /// content with a line over `maxLineLength` or more than `maxEntries` entries, so an
+    /// oversized or malformed file changes nothing.
+    nonisolated static func validatedPlaylistEntries(_ content: String, filename: String) throws -> [String] {
+        var entries: [String] = []
+        // "\r\n" is one Character, so CRLF files count lines correctly
+        let lines = content.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
+
+        for (index, rawLine) in lines.enumerated() {
+            guard rawLine.utf8.count <= PlaylistImportLimits.maxLineLength else {
+                throw PlaylistFileError.lineTooLong(filename: filename, line: index + 1)
+            }
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix(M3UFormat.commentPrefix) else { continue }
+
+            entries.append(line)
+            guard entries.count <= PlaylistImportLimits.maxEntries else {
+                throw PlaylistFileError.tooManyEntries(filename: filename)
+            }
+        }
+        return entries
+    }
+
+    /// Replace's safeguards. Without `allowLargeChanges` it stops when:
+    /// - more entries are unmatched than matched;
+    /// - the file's real folder is unknown and any entry is unmatched (filename-only matching
+    ///   can't tell same-named files apart, so real tracks could silently drop out);
+    /// - the playlist has at least 10 tracks and more than half of them would be removed.
+    /// Returns nil when the replace may go ahead.
+    nonisolated static func replaceSafeguardError(
+        playlistName: String,
+        matchedEntries: Int,
+        unmatchedEntries: Int,
+        currentTrackCount: Int,
+        removedTrackCount: Int,
+        sourceFolderKnown: Bool,
+        allowLargeChanges: Bool
+    ) -> PlaylistReplaceError? {
+        guard !allowLargeChanges else { return nil }
+        let totalEntries = matchedEntries + unmatchedEntries
+
+        if unmatchedEntries > matchedEntries {
+            return .tooFewMatched(matched: matchedEntries, total: totalEntries)
+        }
+        if !sourceFolderKnown && unmatchedEntries > 0 {
+            return .unknownSourceFolder(unmatched: unmatchedEntries, total: totalEntries)
+        }
+        if currentTrackCount >= 10 && removedTrackCount * 2 > currentTrackCount {
+            return .tooManyRemoved(playlistName: playlistName, removed: removedTrackCount, current: currentTrackCount)
+        }
+        return nil
+    }
+
+    /// Replace a regular playlist's tracks with the matched M3U entries, in file order. The
+    /// safeguards, removals, additions and new order all run in one database transaction, so
+    /// on any failure the playlist keeps its tracks. Kept tracks retain their dateAdded. The
+    /// in-memory state is then updated as the playlist editor's save does. Leaves the
+    /// playlist untouched when no entry matches the library.
+    private func replacePlaylistTracks(
+        _ playlist: Playlist,
+        trackPaths: [String],
+        sourceDirectory: URL?,
+        allowLargeChanges: Bool
+    ) async -> PlaylistImportResult {
+        guard !trackPaths.isEmpty else {
+            Logger.error("Empty M3U file: \(playlist.name)")
+            return PlaylistImportResult(
+                playlistName: playlist.name,
+                totalTracksInFile: 0,
+                tracksAdded: 0,
+                tracksMissing: [],
+                error: M3UImportError.emptyFile(filename: "\(playlist.name).m3u")
+            )
+        }
+
+        let matchResult = await matchTracksToLibrary(trackPaths: trackPaths, sourceDirectory: sourceDirectory)
+
+        guard !matchResult.matchedTracks.isEmpty, let dbManager = libraryManager?.databaseManager else {
+            Logger.error("Replace skipped - '\(playlist.name)': 0/\(trackPaths.count) tracks found in library")
+            return PlaylistImportResult(
+                playlistName: playlist.name,
+                totalTracksInFile: trackPaths.count,
+                tracksAdded: 0,
+                tracksMissing: matchResult.unmatchedPaths,
+                error: nil
+            )
+        }
+
+        // One entry per track, first occurrence wins, matching what the database stores
+        var seenTrackIds = Set<Int64>()
+        var uniqueTracks = matchResult.matchedTracks.filter { track in
+            track.trackId.map { seenTrackIds.insert($0).inserted } ?? false
+        }
+        dbManager.populateAlbumArtworkForTracks(&uniqueTracks)
+        let newTracks = uniqueTracks
+        let newTrackIds = newTracks.compactMap { $0.trackId }
+        let newTrackIdSet = Set(newTrackIds)
+
+        let playlistName = playlist.name
+        let matchedEntries = matchResult.matchedTracks.count
+        let unmatchedEntries = matchResult.unmatchedPaths.count
+        let sourceFolderKnown = sourceDirectory != nil
+
+        let changes: (added: Int, removed: Int)
+        do {
+            // The safeguards run inside the write, against the membership being replaced
+            changes = try await dbManager.replacePlaylistTracks(
+                playlistId: playlist.id,
+                orderedTrackIds: newTrackIds
+            ) { currentTrackIds in
+                let removedTrackCount = currentTrackIds.subtracting(newTrackIdSet).count
+                if let refusal = Self.replaceSafeguardError(
+                    playlistName: playlistName,
+                    matchedEntries: matchedEntries,
+                    unmatchedEntries: unmatchedEntries,
+                    currentTrackCount: currentTrackIds.count,
+                    removedTrackCount: removedTrackCount,
+                    sourceFolderKnown: sourceFolderKnown,
+                    allowLargeChanges: allowLargeChanges
+                ) {
+                    throw refusal
+                }
+            }
+        } catch {
+            let replaceError = error as? PlaylistReplaceError ?? .saveFailed(playlistName: playlistName)
+            if case .saveFailed = replaceError {
+                Logger.error("Failed to replace tracks of '\(playlistName)': \(error)")
+            } else {
+                Logger.warning("Replace refused - '\(playlistName)': \(replaceError.localizedDescription)")
+            }
+            return PlaylistImportResult(
+                playlistName: playlistName,
+                totalTracksInFile: trackPaths.count,
+                tracksAdded: 0,
+                tracksMissing: matchResult.unmatchedPaths,
+                error: replaceError
+            )
+        }
+
+        await MainActor.run {
+            applyReplacedTracksInMemory(playlistID: playlist.id, newTracks: newTracks)
+
+            // Show the file's order, as the editor does after a reorder, unless the user
+            // already chose a sort for this playlist. No .trackTableSortChanged post: this
+            // runs in the background, and the table on screen may be another playlist.
+            let sortManager = PlaylistSortManager.shared
+            if !sortManager.hasSortPreference(for: playlist.id) {
+                sortManager.setSortField(.custom, for: playlist.id)
+            }
+        }
+
+        Logger.info(
+            "Replaced tracks of '\(playlistName)': added \(changes.added), removed \(changes.removed), " +
+            "\(newTrackIds.count) total, \(unmatchedEntries) not found"
+        )
+
+        return PlaylistImportResult(
+            playlistName: playlistName,
+            totalTracksInFile: trackPaths.count,
+            tracksAdded: newTrackIds.count,
+            tracksMissing: matchResult.unmatchedPaths,
+            error: nil
+        )
+    }
+
+    /// Mirror a saved replace in memory, as addTracksToPlaylist, removeTracksFromPlaylist
+    /// and applyPlaylistTrackOrder do together. Hot playlists keep their loaded `Track`
+    /// objects for kept tracks, in the new order; cold ones only update the count and
+    /// reload lazily on view.
+    @MainActor
+    private func applyReplacedTracksInMemory(playlistID: UUID, newTracks: [Track]) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+
+        if playlists[index].tracks.isEmpty {
+            playlists[index].trackCount = newTracks.count
+        } else {
+            let existingById = Dictionary(
+                playlists[index].tracks.compactMap { track in track.trackId.map { ($0, track) } }
+            ) { first, _ in first }
+            let now = Date()
+            var addedCount = 0
+            playlists[index].tracks = newTracks.compactMap { track in
+                guard let trackId = track.trackId else { return nil }
+                if let existing = existingById[trackId] {
+                    return existing
+                }
+                // Same staggered dateAdded as the database rows
+                var copy = track
+                copy.dateAdded = now.addingTimeInterval(TimeInterval(addedCount))
+                addedCount += 1
+                return copy
+            }
+            playlists[index].trackCount = playlists[index].tracks.count
+        }
+
+        playlists[index].dateModified = Date()
+    }
+
     // MARK: - Export
     
     func exportPlaylists(_ playlists: [Playlist], to directoryURL: URL) async -> BulkExportResult {

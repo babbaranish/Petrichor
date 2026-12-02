@@ -120,9 +120,12 @@ extension PetrichorApp {
             settingsMenuItem()
         }
         
-        CommandGroup(after: .appInfo) {
-            Divider()
-            checkForUpdatesMenuItem()
+        // Local build: updates disabled, so the menu item is hidden
+        if AppInfo.updatesEnabled {
+            CommandGroup(after: .appInfo) {
+                Divider()
+                checkForUpdatesMenuItem()
+            }
         }
     }
     

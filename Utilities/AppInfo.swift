@@ -54,7 +54,7 @@ enum AppInfo {
     }
 
     /// The app's registered URL scheme from Info.plist
-    /// "petrichor-debug" for dev build and "petrichor" for prod
+    /// "petrichor-anish-debug" for dev build and "petrichor-anish" for local Release
     static var urlScheme: String {
         let types = Bundle.main.infoDictionary?["CFBundleURLTypes"] as? [[String: Any]]
         let scheme = types?
@@ -118,10 +118,14 @@ enum AppInfo {
     }
 
     /// Whether this is the real shipping app, as opposed to a dev build running
-    /// under `org.Petrichor.debug`. Unlike `isDebugBuild` this isn't compile-time:
+    /// under `com.babbaranish.Petrichor.debug`. Unlike `isDebugBuild` this isn't compile-time:
     /// `build-installer.sh --dev` produces an optimized Release build that still
     /// uses the dev bundle identifier, and therefore its own library data.
     static var isProductionBuild: Bool {
         bundleIdentifier == About.bundleIdentifier
     }
+
+    /// Local build: updates disabled. Sparkle is never started, so official releases
+    /// can't download or replace this app. Set to true to restore the updater.
+    static let updatesEnabled = false
 }

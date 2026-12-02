@@ -1,0 +1,144 @@
+name: Build DMG (Petrichor Anish)
+
+# Personal build: compiles the Release app, ad-hoc signs it so the sandbox works
+# on the owner's Mac, and packages "Petrichor (Anish).app" into a .dmg artifact.
+# Not notarized: on first launch, allow it in System Settings > Privacy & Security.
+
+on:
+  push:
+    branches: [ "main", "anish-build" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PREFERRED_XCODE: '27.1'
+  SCHEME: 'Petrichor'
+  PROJECT: 'Petrichor.xcodeproj'
+  APP_DISPLAY_NAME: 'Petrichor (Anish)'
+  DMG_NAME: 'Petrichor-Anish'
+
+jobs:
+  build-dmg:
+    name: Build Release and DMG
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Select Xcode
+        run: |
+          if [ -d "/Applications/Xcode_${PREFERRED_XCODE}.app" ]; then
+            XCODE="/Applications/Xcode_${PREFERRED_XCODE}.app"
+          else
+            XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_27*.app' | sort -V | tail -1)
+          fi
+          if [ -z "$XCODE" ]; then
+            echo "::error::No Xcode 27 found"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      - name: Create Secrets placeholder
+        run: |
+          {
+            echo "// CI placeholder - online features (Last.fm) disabled"
+            echo "LASTFM_API_KEY = "
+            echo "LASTFM_SHARED_SECRET = "
+          } > Configuration/Secrets.xcconfig
+
+      - name: Ensure xcbeautify
+        run: brew list xcbeautify >/dev/null 2>&1 || brew install xcbeautify
+
+      - name: Resolve dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath .spm
+
+      # Ad-hoc signing keeps the sandbox entitlements. The project's Developer ID
+      # identity and --timestamp flag are overridden because there is no
+      # certificate here. Hardened runtime is off because it is only needed for
+      # notarization and can block ad-hoc builds from loading their own frameworks.
+      - name: Build (Release)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -clonedSourcePackagesDirPath .spm \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -resultBundlePath "$RUNNER_TEMP/Release.xcresult" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_IDENTITY="-" \
+            'CODE_SIGN_IDENTITY[sdk=macosx*]=-' \
+            OTHER_CODE_SIGN_FLAGS="" \
+            'OTHER_CODE_SIGN_FLAGS[config=Release][sdk=*]=' \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            ENABLE_HARDENED_RUNTIME=NO \
+            | xcbeautify --renderer github-actions
+
+      - name: Verify app
+        run: |
+          APP="$RUNNER_TEMP/dd/Build/Products/Release/Petrichor.app"
+          test -d "$APP"
+          P="$APP/Contents/Info.plist"
+          ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$P")
+          NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$P")
+          SCHEME_NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$P")
+          AUTO=$(/usr/libexec/PlistBuddy -c 'Print :SUEnableAutomaticChecks' "$P")
+          echo "bundle id: $ID | name: $NAME | url scheme: $SCHEME_NAME | auto update checks: $AUTO"
+          [ "$ID" = "com.babbaranish.Petrichor" ] || { echo "::error::wrong bundle id: $ID"; exit 1; }
+          [ "$NAME" = "$APP_DISPLAY_NAME" ] || { echo "::error::wrong name: $NAME"; exit 1; }
+          [ "$SCHEME_NAME" = "petrichor-anish" ] || { echo "::error::wrong url scheme: $SCHEME_NAME"; exit 1; }
+          [ "$AUTO" = "false" ] || { echo "::error::automatic update checks not disabled"; exit 1; }
+          codesign --verify --deep --strict "$APP"
+          codesign -d --entitlements - "$APP" | grep -q 'com.apple.security.app-sandbox' || { echo "::error::sandbox entitlement missing"; exit 1; }
+          lipo -archs "$APP/Contents/MacOS/Petrichor"
+          ls "$APP/Contents/Resources" | grep -i -E 'icon|Assets' || true
+          strings "$APP/Contents/MacOS/Petrichor" | grep -q 'ImportPlaylistIntent' || { echo "::error::ImportPlaylistIntent not in binary"; exit 1; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Package DMG
+        run: |
+          STAGE="$RUNNER_TEMP/dmg"
+          mkdir -p "$STAGE"
+          ditto "$APP" "$STAGE/${APP_DISPLAY_NAME}.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "$APP_DISPLAY_NAME" -srcfolder "$STAGE" -ov -format UDZO "$RUNNER_TEMP/${DMG_NAME}.dmg"
+          hdiutil verify "$RUNNER_TEMP/${DMG_NAME}.dmg"
+          shasum -a 256 "$RUNNER_TEMP/${DMG_NAME}.dmg" | tee "$RUNNER_TEMP/${DMG_NAME}.dmg.sha256"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Petrichor-Anish-dmg
+          path: |
+            ${{ runner.temp }}/Petrichor-Anish.dmg
+            ${{ runner.temp }}/Petrichor-Anish.dmg.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload xcresult on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-xcresult
+          path: ${{ runner.temp }}/Release.xcresult
+          retention-days: 5
+          if-no-files-found: ignore

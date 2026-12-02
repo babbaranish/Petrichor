@@ -48,20 +48,23 @@ struct GeneralTabView: View {
                         UserDefaults.standard.synchronize()
                         libraryManager.reloadForDuplicateVisibilityChange()
                     }
-                Toggle("Check for updates automatically", isOn: automaticUpdatesBinding)
-                    // Dev builds don't run the updater, so leave the toggle visible but inert
-                    .disabled(!AppInfo.isProductionBuild)
-                    .help(
-                        AppInfo.isProductionBuild
-                            ? "Automatically download and install updates when available"
-                            : "Updates aren't available in development builds"
-                    )
-                    .onChange(of: automaticUpdatesEnabled) { _, newValue in
-                        if let appDelegate = NSApp.delegate as? AppDelegate,
-                           let updater = appDelegate.updaterController?.updater {
-                            updater.automaticallyChecksForUpdates = newValue
+                // Local build: updates disabled, so the toggle is hidden (AppInfo.updatesEnabled)
+                if AppInfo.updatesEnabled {
+                    Toggle("Check for updates automatically", isOn: automaticUpdatesBinding)
+                        // Dev builds don't run the updater, so leave the toggle visible but inert
+                        .disabled(!AppInfo.isProductionBuild)
+                        .help(
+                            AppInfo.isProductionBuild
+                                ? "Automatically download and install updates when available"
+                                : "Updates aren't available in development builds"
+                        )
+                        .onChange(of: automaticUpdatesEnabled) { _, newValue in
+                            if let appDelegate = NSApp.delegate as? AppDelegate,
+                               let updater = appDelegate.updaterController?.updater {
+                                updater.automaticallyChecksForUpdates = newValue
+                            }
                         }
-                    }
+                }
             }
 
             Section("Playback") {

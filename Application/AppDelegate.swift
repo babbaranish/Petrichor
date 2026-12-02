@@ -167,14 +167,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         // Dev builds run under their own bundle identifier, so the production
         // appcast isn't an update path for them - installing a "newer" release
         // would just leave a second app behind. Don't start the updater at all.
-        if AppInfo.isProductionBuild {
+        // Local build: updates disabled (AppInfo.updatesEnabled), so the updater never starts here either.
+        if AppInfo.isProductionBuild && AppInfo.updatesEnabled {
             updaterController = SPUStandardUpdaterController(
                 startingUpdater: true,
                 updaterDelegate: nil,
                 userDriverDelegate: nil
             )
         } else {
-            Logger.info("Dev build (\(AppInfo.bundleIdentifier)) - skipping updater setup")
+            Logger.info("Updater not started (\(AppInfo.bundleIdentifier))")
         }
         
         Logger.info("App finished launching")

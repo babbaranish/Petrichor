@@ -13,7 +13,7 @@ NOTARY_PROFILE="Petrichor"
 
 # Dev distribution (--dev); must match the project's Dev configuration
 DEV_CONFIGURATION="Dev"
-DEV_BUNDLE_ID="org.Petrichor.debug"
+DEV_BUNDLE_ID="com.babbaranish.Petrichor.debug"
 DEV_APP_NAME="Petrichor Dev"
 
 # Read from environment variables
