@@ -243,6 +243,11 @@ struct PlaylistDetailView: View {
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
+
+                    if playlist.type == .regular {
+                        LinkedPlaylistLabel(playlistID: playlist.id)
+                            .id(playlist.id)
+                    }
                 }
             }
         }
@@ -580,6 +585,49 @@ private extension PlaylistDetailView {
                 artworkData = collage
                 updateGradientColors()
             }
+        }
+    }
+}
+
+// MARK: - Linked Playlist Label
+
+/// "Linked to Name.m3u" in the header for playlists synced from the linked playlist folder.
+/// It follows only this playlist's entry in `linkedPlaylistFiles` (an O(1) lookup, deduplicated),
+/// so syncs never re-render the detail view or its track list.
+private struct LinkedPlaylistLabel: View {
+    let playlistID: UUID
+
+    @State private var fileName: String?
+
+    init(playlistID: UUID) {
+        self.playlistID = playlistID
+        _fileName = State(initialValue: LinkedPlaylistFolderSync.shared.linkedPlaylistFiles[playlistID])
+    }
+
+    var body: some View {
+        HStack {
+            if let fileName {
+                Text("•")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+
+                Label(String(localized: "Linked to \(fileName)"), systemImage: "link")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(String(localized: """
+                        Updated from this file when Petrichor opens or on Sync Now. \
+                        Edits made here are replaced on the next sync.
+                        """))
+            }
+        }
+        .onReceive(
+            LinkedPlaylistFolderSync.shared.$linkedPlaylistFiles
+                .map { [playlistID] files in files[playlistID] }
+                .removeDuplicates()
+        ) { name in
+            if name != fileName { fileName = name }
         }
     }
 }

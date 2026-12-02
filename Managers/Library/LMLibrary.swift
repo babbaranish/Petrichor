@@ -253,7 +253,58 @@ extension LibraryManager {
         }
     }
 
-    func refreshLibrary(hardRefresh: Bool = false) {
+    /// Refresh the watched folders. Single-flight: a call made while a refresh runs doesn't scan
+    /// again, it joins the running one. A hard refresh requested during a normal one queues a
+    /// single hard follow-up instead. `completion` runs once, on the main thread, when the
+    /// refresh it joined (or the follow-up) finishes, whether or not any folder needed scanning.
+    func refreshLibrary(hardRefresh: Bool = false, completion: (() -> Void)? = nil) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async {
+                self.refreshLibrary(hardRefresh: hardRefresh, completion: completion)
+            }
+            return
+        }
+
+        if isLibraryRefreshInFlight {
+            if hardRefresh && !isInFlightLibraryRefreshHard {
+                isHardLibraryRefreshQueued = true
+                if let completion { queuedHardLibraryRefreshCompletions.append(completion) }
+                Logger.info("Refresh already running, queued a hard refresh to follow it")
+            } else {
+                if let completion { pendingLibraryRefreshCompletions.append(completion) }
+                Logger.info("Refresh already running, joining it")
+            }
+            return
+        }
+
+        if let completion { pendingLibraryRefreshCompletions.append(completion) }
+        isLibraryRefreshInFlight = true
+        isInFlightLibraryRefreshHard = hardRefresh
+        performLibraryRefresh(hardRefresh: hardRefresh)
+    }
+
+    /// Main thread only. Ends the running refresh: starts the queued hard follow-up if there is
+    /// one (so calls made from the completions join it), then runs and clears the completions.
+    private func finishLibraryRefresh() {
+        let completions = pendingLibraryRefreshCompletions
+        pendingLibraryRefreshCompletions = []
+        isLibraryRefreshInFlight = false
+        isInFlightLibraryRefreshHard = false
+
+        if isHardLibraryRefreshQueued {
+            isHardLibraryRefreshQueued = false
+            pendingLibraryRefreshCompletions = queuedHardLibraryRefreshCompletions
+            queuedHardLibraryRefreshCompletions = []
+            isLibraryRefreshInFlight = true
+            isInFlightLibraryRefreshHard = true
+            Logger.info("Starting queued hard refresh")
+            performLibraryRefresh(hardRefresh: true)
+        }
+
+        completions.forEach { $0() }
+    }
+
+    private func performLibraryRefresh(hardRefresh: Bool) {
         Logger.info("Refreshing library...")
         
         actor ErrorTracker {
@@ -301,6 +352,7 @@ extension LibraryManager {
                 // and this is the manual-refresh resume path for the offline breaker.
                 await MainActor.run { [weak self] in
                     if let self { ArtistBioManager.shared.fetchMissingArtistImages(using: self) }
+                    self?.finishLibraryRefresh()
                 }
                 return
             }
@@ -389,6 +441,9 @@ extension LibraryManager {
                 // breaker resumes while the app stays open (each refresh re-attempts
                 // unstamped artists). No-op when nothing's missing or the feature's off.
                 if let self { ArtistBioManager.shared.fetchMissingArtistImages(using: self) }
+
+                // Run the completions (and any queued hard refresh) once the library is current
+                self?.finishLibraryRefresh()
             }
 
             // Add notifications based on results

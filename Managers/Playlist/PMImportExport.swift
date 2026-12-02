@@ -12,6 +12,7 @@ enum M3UImportError: Error, LocalizedError {
     case fileReadFailed(filename: String)
     case invalidFormat(filename: String)
     case emptyFile(filename: String)
+    case linkedPlaylistNotFound(name: String)
     
     var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ enum M3UImportError: Error, LocalizedError {
             return "File '\(filename)' has invalid M3U format"
         case .emptyFile(let filename):
             return "File '\(filename)' contains no tracks"
+        case .linkedPlaylistNotFound(let name):
+            return "The linked playlist '\(name)' no longer exists"
         }
     }
 }
@@ -31,6 +34,8 @@ struct PlaylistImportResult {
     let tracksAdded: Int
     let tracksMissing: [String]
     let error: Error?
+    /// The created or replaced playlist; nil when nothing was applied
+    var playlistID: UUID?
     
     var isSuccess: Bool {
         error == nil && tracksAdded > 0
@@ -121,6 +126,8 @@ struct PlaylistAutomationImportResult {
     /// update (duplicate entries count once); for Create New, the matched entries, as the
     /// menu import counts them. 0 when nothing changed.
     let trackCount: Int
+    /// The created or replaced playlist; nil when nothing was applied
+    let playlistID: UUID?
 }
 
 struct BulkImportResult {
@@ -269,8 +276,8 @@ extension PlaylistManager {
         libraryManager?.databaseManager.populateAlbumArtworkForTracks(&mutableTracks)
         let tracksWithArtwork = mutableTracks
 
-        await MainActor.run {
-            _ = createPlaylist(name: uniquePlaylistName, tracks: tracksWithArtwork)
+        let createdPlaylistID = await MainActor.run {
+            createPlaylist(name: uniquePlaylistName, tracks: tracksWithArtwork).id
         }
         
         return PlaylistImportResult(
@@ -278,7 +285,8 @@ extension PlaylistManager {
             totalTracksInFile: trackPaths.count,
             tracksAdded: matchResult.matchedTracks.count,
             tracksMissing: matchResult.unmatchedPaths,
-            error: nil
+            error: nil,
+            playlistID: createdPlaylistID
         )
     }
     
@@ -396,13 +404,17 @@ extension PlaylistManager {
     /// artwork. Smart playlists are never matched. If none matches, one is created.
     /// `sourceDirectory` is the playlist file's real folder, or nil when it is unknown (only a
     /// copy was passed); Replace then stops if any entry is unmatched. `allowLargeChanges`
-    /// skips Replace's safeguards (see `replaceSafeguardError`).
+    /// skips Replace's safeguards (see `replaceSafeguardError`). A non-nil `targetPlaylistID`
+    /// (the linked playlist folder) replaces exactly that regular, content-editable playlist
+    /// whatever its name, with the same safeguards, and wins over `replaceExisting`. If it no
+    /// longer exists this returns `linkedPlaylistNotFound` and creates nothing.
     func importPlaylistFromAutomation(
         data: Data,
         playlistName: String,
         sourceDirectory: URL?,
         replaceExisting: Bool,
-        allowLargeChanges: Bool = false
+        allowLargeChanges: Bool = false,
+        targetPlaylistID: UUID? = nil
     ) async -> PlaylistAutomationImportResult {
         guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             Logger.error("Failed to decode '\(playlistName)' (tried UTF-8 and Latin-1)")
@@ -418,6 +430,32 @@ extension PlaylistManager {
         } catch {
             Logger.error("Rejected '\(playlistName)': \(error.localizedDescription)")
             return Self.failedAutomationImport(playlistName: playlistName, error: error)
+        }
+
+        if let targetPlaylistID {
+            let linkedTarget = await MainActor.run {
+                playlists.first { $0.id == targetPlaylistID && $0.type == .regular && $0.isContentEditable }
+            }
+            guard let linkedTarget else {
+                Logger.warning("Linked playlist for '\(playlistName)' no longer exists, nothing imported")
+                return Self.failedAutomationImport(
+                    playlistName: playlistName,
+                    error: M3UImportError.linkedPlaylistNotFound(name: playlistName)
+                )
+            }
+            let result = await replacePlaylistTracks(
+                linkedTarget,
+                trackPaths: trackPaths,
+                sourceDirectory: sourceDirectory,
+                allowLargeChanges: allowLargeChanges
+            )
+            return PlaylistAutomationImportResult(
+                result: result,
+                replacedExisting: true,
+                otherNameMatches: 0,
+                trackCount: result.tracksAdded,
+                playlistID: result.playlistID
+            )
         }
 
         let nameKey = playlistName.lowercased()
@@ -442,7 +480,8 @@ extension PlaylistManager {
                 result: result,
                 replacedExisting: false,
                 otherNameMatches: 0,
-                trackCount: result.tracksAdded
+                trackCount: result.tracksAdded,
+                playlistID: result.playlistID
             )
         }
 
@@ -456,7 +495,8 @@ extension PlaylistManager {
             result: result,
             replacedExisting: true,
             otherNameMatches: replaceTargets.count - 1,
-            trackCount: result.tracksAdded
+            trackCount: result.tracksAdded,
+            playlistID: result.playlistID
         )
     }
 
@@ -468,7 +508,13 @@ extension PlaylistManager {
             tracksMissing: [],
             error: error
         )
-        return PlaylistAutomationImportResult(result: result, replacedExisting: false, otherNameMatches: 0, trackCount: 0)
+        return PlaylistAutomationImportResult(
+            result: result,
+            replacedExisting: false,
+            otherNameMatches: 0,
+            trackCount: 0,
+            playlistID: nil
+        )
     }
 
     /// Reads a playlist file for automation. Requires a regular file with an .m3u or .m3u8
@@ -684,7 +730,8 @@ extension PlaylistManager {
             totalTracksInFile: trackPaths.count,
             tracksAdded: newTrackIds.count,
             tracksMissing: matchResult.unmatchedPaths,
-            error: nil
+            error: nil,
+            playlistID: playlist.id
         )
     }
 

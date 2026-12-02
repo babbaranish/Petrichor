@@ -31,6 +31,13 @@ class AppCoordinator: ObservableObject {
 
         Self.shared = self
 
+        // Previews build AppCoordinator too; they must not touch the linked folder
+        if ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" {
+            Task { @MainActor [libraryManager, playlistManager] in
+                LinkedPlaylistFolderSync.shared.start(libraryManager: libraryManager, playlistManager: playlistManager)
+            }
+        }
+
         InternetRadioManager.shared.prepareForLaunch(
             stations: libraryManager.databaseManager.loadStationSummaries()
         )

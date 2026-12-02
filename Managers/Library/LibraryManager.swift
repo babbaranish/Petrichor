@@ -103,6 +103,15 @@ class LibraryManager: ObservableObject {
     internal var securityScopedFolderURLs: [Int64: URL] = [:]
     internal let securityScopedFolderURLsLock = NSLock()
     private var pendingLibraryReload: DispatchWorkItem?
+    /// Single-flight state for `refreshLibrary` (main thread only). A call made while a refresh
+    /// runs joins it, and its completion runs when that refresh finishes.
+    internal var isLibraryRefreshInFlight = false
+    internal var isInFlightLibraryRefreshHard = false
+    internal var pendingLibraryRefreshCompletions: [() -> Void] = []
+    /// A hard refresh requested while a normal one runs isn't downgraded: one hard refresh is
+    /// queued to run after it, and these completions run when that follow-up finishes.
+    internal var isHardLibraryRefreshQueued = false
+    internal var queuedHardLibraryRefreshCompletions: [() -> Void] = []
 
     // Database manager
     let databaseManager: DatabaseManager

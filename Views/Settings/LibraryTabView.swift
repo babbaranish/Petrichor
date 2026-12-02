@@ -75,9 +75,10 @@ struct LibraryTabView: View {
                 foldersSection
                 resetRow
             }
+
+            LinkedPlaylistFolderSection()
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
         .padding(5)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(refreshOverlay)
@@ -434,6 +435,9 @@ struct LibraryTabView: View {
     }
 
     private func resetLibraryData() {
+        // Reset removes every playlist, so the folder link and its file records go too.
+        LinkedPlaylistFolderSync.shared.unlinkFolder()
+
         if let coordinator = AppCoordinator.shared {
             coordinator.playbackManager.stop()
             coordinator.playlistManager.clearQueue()
