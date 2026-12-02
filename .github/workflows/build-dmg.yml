@@ -122,7 +122,7 @@ jobs:
           codesign --verify --deep --strict "$APP"
           codesign -d --entitlements - "$APP" | grep -q 'com.apple.security.app-sandbox' || { echo "::error::sandbox entitlement missing"; exit 1; }
           lipo -archs "$APP/Contents/MacOS/Petrichor"
-          ls "$APP/Contents/Resources" | grep -i -E 'icon|Assets' || true
+          find "$APP/Contents/Resources" -maxdepth 1 \( -iname '*icon*' -o -iname 'Assets*' \) -print
           strings "$APP/Contents/MacOS/Petrichor" | grep -q 'ImportPlaylistIntent' || { echo "::error::ImportPlaylistIntent not in binary"; exit 1; }
           echo "APP=$APP" >> "$GITHUB_ENV"
 
