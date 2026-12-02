@@ -66,10 +66,30 @@ jobs:
             -scheme "$SCHEME" \
             -clonedSourcePackagesDirPath .spm
 
-      # Ad-hoc signing keeps the sandbox entitlements. The project's Developer ID
-      # identity and --timestamp flag are overridden because there is no
-      # certificate here. Hardened runtime is off because it is only needed for
-      # notarization and can block ad-hoc builds from loading their own frameworks.
+      # Ad-hoc signing keeps the sandbox entitlements. The project signs with the
+      # upstream Developer ID and team and adds --timestamp; none of that exists
+      # here, so an xcconfig overrides them (xcconfig supports the [sdk=...] and
+      # [config=...] conditions the project uses; command-line arguments don't).
+      # Hardened runtime is off because it is only needed for notarization and
+      # can block ad-hoc builds from loading their own frameworks.
+      - name: Write ad-hoc signing overrides
+        run: |
+          cat > "$RUNNER_TEMP/adhoc-signing.xcconfig" <<'XCCONFIG'
+          CODE_SIGN_STYLE = Manual
+          CODE_SIGN_IDENTITY = -
+          CODE_SIGN_IDENTITY[sdk=macosx*] = -
+          DEVELOPMENT_TEAM =
+          DEVELOPMENT_TEAM[sdk=macosx*] =
+          PROVISIONING_PROFILE_SPECIFIER =
+          OTHER_CODE_SIGN_FLAGS =
+          OTHER_CODE_SIGN_FLAGS[config=Release][sdk=*] =
+          ENABLE_HARDENED_RUNTIME = NO
+          ENABLE_HARDENED_RUNTIME[config=Release] = NO
+          CODE_SIGNING_ALLOWED = YES
+          CODE_SIGNING_REQUIRED = NO
+          XCCONFIG
+          cat "$RUNNER_TEMP/adhoc-signing.xcconfig"
+
       - name: Build (Release)
         run: |
           set -o pipefail
@@ -81,16 +101,8 @@ jobs:
             -clonedSourcePackagesDirPath .spm \
             -derivedDataPath "$RUNNER_TEMP/dd" \
             -resultBundlePath "$RUNNER_TEMP/Release.xcresult" \
+            -xcconfig "$RUNNER_TEMP/adhoc-signing.xcconfig" \
             ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGN_STYLE=Manual \
-            DEVELOPMENT_TEAM="" \
-            CODE_SIGN_IDENTITY="-" \
-            'CODE_SIGN_IDENTITY[sdk=macosx*]=-' \
-            OTHER_CODE_SIGN_FLAGS="" \
-            'OTHER_CODE_SIGN_FLAGS[config=Release][sdk=*]=' \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=YES \
-            ENABLE_HARDENED_RUNTIME=NO \
             | xcbeautify --renderer github-actions
 
       - name: Verify app
