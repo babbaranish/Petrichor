@@ -53,6 +53,8 @@ struct TrackLyricsContent: View {
     @State private var fetchFailed = false
     @State private var currentLineIndex: Int = -1
     @State private var hasTimedLyrics: Bool = false
+    /// Timed line under the pointer; it brightens to show it can be clicked to seek.
+    @State private var hoveredLineIndex: Int?
 
     private var currentTrack: Track? {
         playbackManager.currentTrack
@@ -143,12 +145,13 @@ struct TrackLyricsContent: View {
                 VStack(spacing: fontSize * 0.7) {
                     ForEach(Array(lyricLines.enumerated()), id: \.offset) { index, line in
                         let isActive = hasTimedLyrics && currentLineIndex == index
+                        let isHovered = hasTimedLyrics && hoveredLineIndex == index
                         let lyricText = line.text.isEmpty ? " " : line.text
 
                         ZStack {
                             Text(lyricText)
                                 .font(.system(size: fontSize))
-                                .foregroundColor(inactiveColor)
+                                .foregroundColor(isHovered ? activeColor : inactiveColor)
                                 .opacity(isActive ? 0.0 : 1.0)
                                 .accessibilityHidden(true)
 
@@ -164,13 +167,26 @@ struct TrackLyricsContent: View {
                         .lineSpacing(6)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(lyricText)
+                        .modifier(LyricSeekOnTap(
+                            enabled: hasTimedLyrics,
+                            onHover: { hovering in
+                                if hovering {
+                                    hoveredLineIndex = index
+                                } else if hoveredLineIndex == index {
+                                    hoveredLineIndex = nil
+                                }
+                            },
+                            action: { seek(to: line) }
+                        ))
                         .id(index)
                         .animation(.smooth(duration: 0.25), value: isActive)
                     }
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity)
-                .textSelection(.enabled)
+                // Timed lyrics are clickable to seek, and selection would swallow those
+                // clicks, so text stays selectable only for untimed (plain) lyrics.
+                .modifier(LyricTextSelection(enabled: !hasTimedLyrics))
             }
             .scrollIndicators(.never)
             .onChange(of: currentLineIndex) { _, newIndex in
@@ -237,10 +253,21 @@ struct TrackLyricsContent: View {
     private func apply(_ lyrics: LyricsStore.Lyrics) {
         lyricLines = lyrics.lines
         hasTimedLyrics = lyrics.hasTimed
+        hoveredLineIndex = nil
         isLoading = false
         fetchFailed = false
         currentLineIndex = -1
         updateCurrentLine(for: playbackManager.playbackProgressState.currentTime)
+    }
+
+    /// Jump playback to the start of a timed lyric line and highlight it right away.
+    /// Like Spotify, clicking a line while paused also starts playback.
+    private func seek(to line: LyricLine) {
+        playbackManager.seekTo(time: line.startTime)
+        updateCurrentLine(for: line.startTime)
+        if !playbackManager.isPlaying {
+            playbackManager.togglePlayPause()
+        }
     }
 
     /// Determine the current lyric line based on playback time.
@@ -259,6 +286,43 @@ struct TrackLyricsContent: View {
 
         if newIndex != currentLineIndex {
             currentLineIndex = newIndex
+        }
+    }
+}
+
+/// Makes a timed lyric line clickable: a click seeks to the line, hovering reports the
+/// line so it can brighten, the pointer shows a link cursor, and VoiceOver gets a
+/// "Play from here" action. Untimed lines are untouched.
+private struct LyricSeekOnTap: ViewModifier {
+    let enabled: Bool
+    let onHover: (Bool) -> Void
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .contentShape(Rectangle())
+                .onTapGesture(perform: action)
+                .onHover(perform: onHover)
+                .pointerStyle(.link)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(named: Text("Play from here"), action)
+        } else {
+            content
+        }
+    }
+}
+
+/// Enables text selection only when requested (untimed lyrics), so selection never
+/// competes with click-to-seek on timed lyrics.
+private struct LyricTextSelection: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.textSelection(.enabled)
+        } else {
+            content.textSelection(.disabled)
         }
     }
 }
