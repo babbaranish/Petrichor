@@ -309,7 +309,7 @@ private struct LyricSeekOnTap: ViewModifier {
                 .onHover(perform: onHover)
                 .pointerStyle(.link)
                 .accessibilityAddTraits(.isButton)
-                .accessibilityAction(action)
+                .accessibilityAction(.default) { action() }
                 .accessibilityAction(named: Text("Play from here"), action)
         } else {
             content
