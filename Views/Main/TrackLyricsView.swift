@@ -190,6 +190,9 @@ struct TrackLyricsContent: View {
             }
             .scrollIndicators(.never)
             .onChange(of: currentLineIndex) { _, newIndex in
+                // onHover only re-evaluates on mouse movement, so the auto-scroll below
+                // would leave a stale highlight on a line that moved away from the pointer.
+                if hoveredLineIndex != nil { hoveredLineIndex = nil }
                 guard hasTimedLyrics, newIndex >= 0 else { return }
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                     proxy.scrollTo(newIndex, anchor: .center)
@@ -306,6 +309,7 @@ private struct LyricSeekOnTap: ViewModifier {
                 .onHover(perform: onHover)
                 .pointerStyle(.link)
                 .accessibilityAddTraits(.isButton)
+                .accessibilityAction(action)
                 .accessibilityAction(named: Text("Play from here"), action)
         } else {
             content
